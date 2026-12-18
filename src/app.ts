@@ -1,0 +1,65 @@
+
+import express from "express";
+import cors from "cors";
+import helmet from "helmet";
+import { toNodeHandler } from "better-auth/node";
+import { auth } from "./config/auth.js";
+import { authenticate } from "./middleware/authenticate.js";
+import { authorize } from "./middleware/authorize.js";
+import sellerApplicationRoutes from "./modules/seller-applications/seller-applications.routes.js";
+import adminSellerApplicationRoutes from "./modules/admin/seller-applications.routes.js";
+
+
+const app = express();
+
+app.use(helmet());
+
+app.use(
+  cors({
+    origin: "http://localhost:3000",
+    credentials: true,
+  })
+);
+
+// Better Auth must come before express.json()
+app.all("/api/auth/*splat", toNodeHandler(auth));
+
+app.use(express.json());
+app.use("/api/seller-applications", sellerApplicationRoutes);
+
+app.use(
+  "/api/admin/seller-applications",
+  adminSellerApplicationRoutes
+);
+
+app.get("/api/health", (_req, res) => {
+  res.status(200).json({
+    success: true,
+    message: "PixelMart API is running",
+  });
+});
+
+app.get("/api/me", authenticate, (req, res) => {
+  const user = res.locals.authUser;
+
+  res.status(200).json({
+    success: true,
+    user: {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      isBlocked: user.isBlocked,
+    },
+  });
+});
+
+app.get("/api/admin/test",authenticate, authorize("admin"),(_req, res) => {
+    res.json({
+      success: true,
+      message: "Admin access granted",
+    });
+  }
+);
+
+export default app;
