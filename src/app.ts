@@ -8,6 +8,12 @@ import { authenticate } from "./middleware/authenticate.js";
 import { authorize } from "./middleware/authorize.js";
 import sellerApplicationRoutes from "./modules/seller-applications/seller-applications.routes.js";
 import adminSellerApplicationRoutes from "./modules/admin/seller-applications.routes.js";
+import sellerUploadRoutes from "./modules/seller/uploads.routes.js";
+import sellerProductRoutes from "./modules/seller/products.routes.js";
+import adminProductRoutes from "./modules/admin/products.routes.js";
+import publicProductRoutes from "./modules/products/products.routes.js";
+
+
 
 
 const app = express();
@@ -26,6 +32,12 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 
 app.use(express.json());
 app.use("/api/seller-applications", sellerApplicationRoutes);
+app.use("/api/seller/uploads", sellerUploadRoutes);
+app.use("/api/seller/products", sellerProductRoutes);
+app.use("/api/admin/products", adminProductRoutes);
+app.use("/api/products", publicProductRoutes);
+
+
 
 app.use(
   "/api/admin/seller-applications",
