@@ -12,6 +12,9 @@ import sellerUploadRoutes from "./modules/seller/uploads.routes.js";
 import sellerProductRoutes from "./modules/seller/products.routes.js";
 import adminProductRoutes from "./modules/admin/products.routes.js";
 import publicProductRoutes from "./modules/products/products.routes.js";
+import cartRoutes from "./modules/cart/cart.routes.js";
+import orderRoutes from "./modules/orders/orders.routes.js";
+import paymentRoutes from "./modules/payments/payments.routes.js";
 
 
 
@@ -31,11 +34,15 @@ app.use(
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 app.use("/api/seller-applications", sellerApplicationRoutes);
 app.use("/api/seller/uploads", sellerUploadRoutes);
 app.use("/api/seller/products", sellerProductRoutes);
 app.use("/api/admin/products", adminProductRoutes);
 app.use("/api/products", publicProductRoutes);
+app.use("/api/cart", cartRoutes);
+app.use("/api/orders", orderRoutes);
+app.use("/api/payments/sslcommerz", paymentRoutes);
 
 
 

@@ -1,8 +1,34 @@
 import { Router } from "express";
 import type { Response } from "express";
+import { ObjectId } from "mongodb";
 import { getDB } from "../../config/db.js";
 
 const router = Router();
+
+/**
+ * Explicit allowlist of fields safe to expose on public product endpoints.
+ * Using an allowlist guarantees internal identifiers and private storage
+ * metadata (such as `fileId`, Cloudinary URLs, `publicId`, `reviewedBy`,
+ * `reviewedAt`, or `rejectionReason`) can never leak into public responses.
+ */
+export const PUBLIC_PRODUCT_PROJECTION = {
+  _id: 1,
+  sellerId: 1,
+  title: 1,
+  description: 1,
+  price: 1,
+  currency: 1,
+  category: 1,
+  tags: 1,
+  status: 1,
+  totalSales: 1,
+  averageRating: 1,
+  reviewCount: 1,
+  createdAt: 1,
+  updatedAt: 1,
+} as const;
+
+export const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
 
 /**
  * Allowed `sort` values → MongoDB sort specs. Sorting always happens
@@ -145,10 +171,7 @@ router.get("/", async (req, res, next) => {
       db
         .collection("product")
         .find(filter)
-        .project({
-          fileId: 0,
-          reviewedBy: 0,
-        })
+        .project(PUBLIC_PRODUCT_PROJECTION)
         .sort(sortSpec)
         .skip(skip)
         .limit(limit)
@@ -166,6 +189,45 @@ router.get("/", async (req, res, next) => {
         totalPages: Math.ceil(total / limit),
       },
       products,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/:id", async (req, res, next) => {
+  try {
+    const { id } = req.params;
+
+    if (!OBJECT_ID_PATTERN.test(id) || !ObjectId.isValid(id)) {
+      return res.status(404).json({
+        success: false,
+        message: "Product not found",
+      });
+    }
+
+    const product = await getDB()
+      .collection("product")
+      .findOne(
+        {
+          _id: new ObjectId(id),
+          status: "approved",
+        },
+        {
+          projection: PUBLIC_PRODUCT_PROJECTION,
+        }
+      );
+
+    if (!product) {
+      return res.status(404).json({
+        success: false,
+        message: "Product not found",
+      });
+    }
+
+    return res.json({
+      success: true,
+      product,
     });
   } catch (error) {
     next(error);
