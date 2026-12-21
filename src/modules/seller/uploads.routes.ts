@@ -58,7 +58,13 @@ router.post(
         userId: user.id,
         publicId: result.public_id,
         resourceType: result.resource_type,
-        format: result.format,
+        // Cloudinary raw uploads keep the extension in `public_id` and return
+        // no `format` field. Fall back to the file extension so the stored
+        // record is explicit (and null only when the file has no extension).
+        format:
+          typeof result.format === "string" && result.format.trim() !== ""
+            ? result.format.trim()
+            : extension.replace(/^\./, "") || null,
         originalName: file.originalname,
         size: result.bytes,
         createdAt: new Date(),

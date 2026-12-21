@@ -15,6 +15,10 @@ router.get("/pending", async (_req, res, next) => {
     const products = await getDB()
       .collection("product")
       .find({ status: "pending" })
+      .project({
+        fileId: 0,
+        reviewedBy: 0,
+      })
       .sort({ createdAt: -1 })
       .toArray();
 

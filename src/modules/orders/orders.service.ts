@@ -13,6 +13,7 @@ export interface OrderItemSnapshot {
   price: number;
   priceCents: number;
   currency: string;
+  image?: string | null;
   fileId: ObjectId;
 }
 
@@ -62,6 +63,7 @@ interface PublicProductDoc {
   category: string;
   price: number;
   currency: string;
+  image?: string | null;
   status: string;
   fileId: ObjectId;
 }
@@ -73,6 +75,7 @@ const ORDER_PRODUCT_PROJECTION = {
   category: 1,
   price: 1,
   currency: 1,
+  image: 1,
   fileId: 1,
 } as const;
 
@@ -176,6 +179,7 @@ export function serializeOrder(doc: OrderDoc) {
       price: item.price,
       priceCents: item.priceCents,
       currency: item.currency,
+      image: item.image ?? null,
     })),
     currency: doc.currency,
     totalCents: doc.totalCents,
@@ -248,6 +252,7 @@ export async function createOrderFromCart(buyerId: string): Promise<OrderDoc> {
       price: priceCents / 100,
       priceCents,
       currency,
+      image: product.image ?? null,
       fileId: product.fileId,
     };
   });
@@ -447,6 +452,26 @@ export async function markOrderPaid(
         userId: updated.buyerId,
         productId: { $in: paidProductIds },
       });
+
+      // The pending → paid transition happens exactly once (atomic filter),
+      // so incrementing the public sales counters here cannot double-count.
+      // Dashboard revenue is still derived from paid order documents, which
+      // stay the source of truth even if this counter update fails.
+      try {
+        await db.collection("product").bulkWrite(
+          updated.items.map((item) => ({
+            updateOne: {
+              filter: { _id: item.productId },
+              update: { $inc: { totalSales: 1 } },
+            },
+          }))
+        );
+      } catch (error) {
+        console.error(
+          "[orders] failed to update product sales counters:",
+          error instanceof Error ? error.message : "unknown error"
+        );
+      }
     }
 
     return {

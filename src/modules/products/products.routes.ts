@@ -19,6 +19,7 @@ export const PUBLIC_PRODUCT_PROJECTION = {
   price: 1,
   currency: 1,
   category: 1,
+  image: 1,
   tags: 1,
   status: 1,
   totalSales: 1,

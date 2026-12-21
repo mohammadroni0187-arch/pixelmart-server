@@ -28,6 +28,7 @@ interface PublicProductDoc {
   price: number;
   currency: string;
   category: string;
+  image?: string | null;
   tags: string[];
   status: string;
   totalSales: number;

@@ -1,7 +1,9 @@
 
 import express from "express";
+import type { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
+import multer from "multer";
 import { toNodeHandler } from "better-auth/node";
 import { auth } from "./config/auth.js";
 import { authenticate } from "./middleware/authenticate.js";
@@ -9,7 +11,9 @@ import { authorize } from "./middleware/authorize.js";
 import sellerApplicationRoutes from "./modules/seller-applications/seller-applications.routes.js";
 import adminSellerApplicationRoutes from "./modules/admin/seller-applications.routes.js";
 import sellerUploadRoutes from "./modules/seller/uploads.routes.js";
+import imageUploadRoutes from "./modules/uploads/image-uploads.routes.js";
 import sellerProductRoutes from "./modules/seller/products.routes.js";
+import sellerDashboardRoutes from "./modules/seller/dashboard.routes.js";
 import adminProductRoutes from "./modules/admin/products.routes.js";
 import publicProductRoutes from "./modules/products/products.routes.js";
 import cartRoutes from "./modules/cart/cart.routes.js";
@@ -45,8 +49,10 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use("/api/seller-applications", sellerApplicationRoutes);
+app.use("/api/uploads", imageUploadRoutes);
 app.use("/api/seller/uploads", sellerUploadRoutes);
 app.use("/api/seller/products", sellerProductRoutes);
+app.use("/api/seller", sellerDashboardRoutes);
 app.use("/api/admin/products", adminProductRoutes);
 app.use("/api/products", publicProductRoutes);
 app.use("/api/cart", cartRoutes);
@@ -77,6 +83,7 @@ app.get("/api/me", authenticate, (req, res) => {
       id: user.id,
       name: user.name,
       email: user.email,
+      image: user.image ?? null,
       role: user.role,
       isBlocked: user.isBlocked,
     },
@@ -87,6 +94,53 @@ app.get("/api/admin/test",authenticate, authorize("admin"),(_req, res) => {
     res.json({
       success: true,
       message: "Admin access granted",
+    });
+  }
+);
+
+// Central JSON error handler. Keeps upload validation errors (Multer) and
+// unexpected failures in the same `{ success, message }` shape as every other
+// API response, without leaking stack traces or file-system details.
+app.use(
+  (error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (error instanceof multer.MulterError) {
+      const message =
+        error.code === "LIMIT_FILE_SIZE"
+          ? error.field === "image"
+            ? "Image is too large. Maximum allowed size is 5 MB."
+            : "File is too large. Maximum allowed size is 50 MB."
+          : error.code === "LIMIT_FILE_COUNT"
+            ? "Only one file can be uploaded at a time."
+            : "File upload failed. Please check the file and try again.";
+      return res.status(400).json({ success: false, message });
+    }
+
+    if (
+      error instanceof Error &&
+      error.message.startsWith("Unsupported file type")
+    ) {
+      return res.status(400).json({ success: false, message: error.message });
+    }
+
+    const status =
+      typeof (error as { status?: unknown } | null)?.status === "number"
+        ? (error as { status: number }).status
+        : 500;
+
+    if (status >= 400 && status < 500) {
+      return res.status(status).json({
+        success: false,
+        message: "Invalid request",
+      });
+    }
+
+    console.error(
+      "[server] unhandled error:",
+      error instanceof Error ? error.message : "unknown error"
+    );
+    return res.status(500).json({
+      success: false,
+      message: "Internal server error",
     });
   }
 );

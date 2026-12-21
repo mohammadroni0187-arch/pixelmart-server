@@ -18,6 +18,41 @@ import cloudinary from "../../config/cloudinary.js";
 
 const router = Router();
 
+/**
+ * Local file metadata needed to authorize and sign a private download.
+ * `format` is optional: raw Cloudinary uploads keep the extension inside
+ * `public_id` and return no `format` field.
+ */
+interface DownloadableProductFile {
+  _id: ObjectId;
+  userId: string;
+  publicId?: unknown;
+  resourceType?: unknown;
+  format?: unknown;
+  originalName?: unknown;
+}
+
+function toObjectId(value: unknown): ObjectId | null {
+  if (value instanceof ObjectId) return value;
+  if (
+    typeof value === "string" &&
+    OBJECT_ID_PATTERN.test(value) &&
+    ObjectId.isValid(value)
+  ) {
+    return new ObjectId(value);
+  }
+  return null;
+}
+
+function isCloudinaryNotFound(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const nested = (error as { error?: unknown }).error;
+  if (typeof nested === "object" && nested !== null) {
+    return (nested as { http_code?: unknown }).http_code === 404;
+  }
+  return (error as { http_code?: unknown }).http_code === 404;
+}
+
 // Only authenticated, non-blocked buyers can create or view their own orders.
 router.use(authenticate, authorize("buyer"));
 
@@ -189,16 +224,28 @@ router.get("/:id/items/:productId/download", async (req, res, next) => {
       });
     }
 
+    const fileObjectId = toObjectId(item.fileId);
+    const sellerId = typeof item.sellerId === "string" ? item.sellerId : "";
+
+    if (!fileObjectId || !sellerId) {
+      return res.status(404).json({
+        success: false,
+        message: "Product file is unavailable",
+      });
+    }
+
     // Find the private file and verify its seller ownership.
-    const uploadedFile = await db.collection("productFile").findOne({
-      _id: item.fileId,
-      userId: item.sellerId,
-    });
+    const uploadedFile = await db
+      .collection<DownloadableProductFile>("productFile")
+      .findOne({
+        _id: fileObjectId,
+        userId: sellerId,
+      });
 
     if (
       !uploadedFile ||
       typeof uploadedFile.publicId !== "string" ||
-      typeof uploadedFile.format !== "string" ||
+      uploadedFile.publicId.trim() === "" ||
       uploadedFile.resourceType !== "raw"
     ) {
       return res.status(404).json({
@@ -207,15 +254,51 @@ router.get("/:id/items/:productId/download", async (req, res, next) => {
       });
     }
 
+    // Raw uploads have no separate `format` field (the extension lives in
+    // public_id), so only pass a real format string when one was stored.
+    const format =
+      typeof uploadedFile.format === "string" &&
+      uploadedFile.format.trim() !== ""
+        ? uploadedFile.format.trim()
+        : undefined;
+
+    // Confirm the private Cloudinary asset still exists before handing out a
+    // signed URL so a deleted asset produces a clear error instead of a broken
+    // browser download.
+    try {
+      await cloudinary.api.resource(uploadedFile.publicId, {
+        resource_type: "raw",
+        type: "authenticated",
+      });
+    } catch (error) {
+      if (isCloudinaryNotFound(error)) {
+        return res.status(404).json({
+          success: false,
+          message: "Product file is unavailable",
+        });
+      }
+      return next(error);
+    }
+
+    const attachment =
+      typeof uploadedFile.originalName === "string" &&
+      uploadedFile.originalName.trim() !== ""
+        ? uploadedFile.originalName.trim()
+        : undefined;
+
     // Generate a temporary authenticated download URL (5 minutes).
     const downloadUrl = cloudinary.utils.private_download_url(
       uploadedFile.publicId,
-      uploadedFile.format,
+      format ?? "",
       {
         resource_type: "raw",
         type: "authenticated",
         expires_at: Math.floor(Date.now() / 1000) + 300,
-        attachment: uploadedFile.originalName,
+        // Runtime accepts the desired download filename here (the SDK types
+        // only declare a boolean `attachment` flag).
+        ...(attachment
+          ? { attachment: attachment as unknown as boolean }
+          : {}),
       }
     );
 
