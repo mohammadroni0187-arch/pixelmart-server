@@ -25,6 +25,8 @@ export interface OrderPaymentInfo {
   riskLevel?: string;
   sessionKey?: string;
   gatewayUrl?: string;
+  sessionId?: string;
+  paymentIntentId?: string;
   validatedAt?: Date;
   failureReason?: string;
 }
@@ -39,7 +41,8 @@ export interface OrderDoc {
   totalAmount: number;
   orderStatus: OrderStatus;
   paymentStatus: PaymentStatus;
-  paymentProvider: "sslcommerz";
+  // Legacy documents may still say "sslcommerz"; new orders use "stripe".
+  paymentProvider: "sslcommerz" | "stripe";
   payment: OrderPaymentInfo;
   cartSnapshotHash: string;
   createdAt: Date;
@@ -287,7 +290,7 @@ export async function createOrderFromCart(buyerId: string): Promise<OrderDoc> {
     totalAmount: totalCents / 100,
     orderStatus: "pending",
     paymentStatus: "pending",
-    paymentProvider: "sslcommerz",
+    paymentProvider: "stripe",
     payment: {},
     cartSnapshotHash,
     createdAt: now,
@@ -329,8 +332,41 @@ export async function saveOrderPaymentSession(
       },
       {
         $set: {
+          paymentProvider: "sslcommerz",
           "payment.sessionKey": sessionKey,
           "payment.gatewayUrl": gatewayUrl,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+  if (result.matchedCount !== 1) {
+    throw new PaymentSessionSaveError();
+  }
+}
+
+/**
+ * Saves the Stripe Checkout Session ID and provider on a still-pending order.
+ * The guarded filter makes the write safe: a paid, failed or cancelled order
+ * can never be overwritten, and a concurrent state change surfaces as
+ * PaymentSessionSaveError instead of silently losing the transition.
+ */
+export async function saveOrderStripeCheckoutSession(
+  orderId: ObjectId,
+  sessionId: string
+): Promise<void> {
+  const result = await getDB()
+    .collection<OrderDoc>("order")
+    .updateOne(
+      {
+        _id: orderId,
+        orderStatus: "pending",
+        paymentStatus: "pending",
+      },
+      {
+        $set: {
+          paymentProvider: "stripe",
+          "payment.sessionId": sessionId,
           updatedAt: new Date(),
         },
       }
@@ -361,6 +397,8 @@ export async function markOrderPaid(
     cardBrand?: string;
     storeAmount?: string;
     riskLevel?: string;
+    sessionId?: string;
+    paymentIntentId?: string;
   }
 ): Promise<TransitionOutcome> {
   const db = getDB();
@@ -384,6 +422,12 @@ export async function markOrderPaid(
         "payment.storeAmount": details.storeAmount ?? "",
         "payment.riskLevel": details.riskLevel ?? "0",
         "payment.validatedAt": now,
+        ...(details.sessionId
+          ? { "payment.sessionId": details.sessionId }
+          : {}),
+        ...(details.paymentIntentId
+          ? { "payment.paymentIntentId": details.paymentIntentId }
+          : {}),
         updatedAt: now,
       },
       $unset: {

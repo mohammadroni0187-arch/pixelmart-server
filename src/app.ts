@@ -15,6 +15,7 @@ import publicProductRoutes from "./modules/products/products.routes.js";
 import cartRoutes from "./modules/cart/cart.routes.js";
 import orderRoutes from "./modules/orders/orders.routes.js";
 import paymentRoutes from "./modules/payments/payments.routes.js";
+import stripePaymentRoutes from "./modules/payments/stripe.routes.js";
 
 
 
@@ -30,6 +31,14 @@ app.use(
   })
 );
 
+// Stripe webhooks require the raw request body for signature verification.
+// Mounted BEFORE express.json() so the payload is never parsed or re-encoded;
+// body-parser skips this request afterwards because the stream is consumed.
+app.use(
+  "/api/payments/stripe/webhook",
+  express.raw({ type: "application/json" })
+);
+
 // Better Auth must come before express.json()
 app.all("/api/auth/*splat", toNodeHandler(auth));
 
@@ -42,6 +51,7 @@ app.use("/api/admin/products", adminProductRoutes);
 app.use("/api/products", publicProductRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/payments/stripe", stripePaymentRoutes);
 app.use("/api/payments/sslcommerz", paymentRoutes);
 
 
