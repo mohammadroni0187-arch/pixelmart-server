@@ -43,7 +43,9 @@ app.use(helmet());
 // to this API. `credentials: true` is required for Better Auth cookies.
 app.use(
   cors({
-    origin: isAllowedOrigin,
+    origin(origin, callback) {
+      callback(null, isAllowedOrigin(origin));
+    },
     credentials: true,
   })
 );
