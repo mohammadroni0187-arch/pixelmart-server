@@ -79,20 +79,90 @@ const INDEXES: IndexSpec[] = [
 
 let ensurePromise: Promise<void> | null = null;
 
+function sameKey(
+  a: Record<string, unknown>,
+  b: Record<string, 1 | -1>
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k, index) => k === keysB[index] && a[k] === b[k]);
+}
+
+function isNamespaceNotFound(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === 26
+  );
+}
+
 /**
  * Creates every index above. Idempotent and safe to call concurrently —
- * `createIndex` is a no-op when the index already exists with the same spec.
- * Failures are logged but never block server startup: a missing index degrades
- * performance, not correctness.
+ * skips indexes that already exist under another name (e.g. Better Auth's
+ * `user_email_uidx` or module-level named indexes) so startup never emits
+ * `Index already exists with a different name` warnings or drops indexes.
+ * Failures are logged but never block server startup.
  */
 export function ensureIndexes(db: Db): Promise<void> {
   if (!ensurePromise) {
     ensurePromise = (async () => {
+      const existingByCollection = new Map<
+        string,
+        Array<{
+          key: Record<string, unknown>;
+          unique?: boolean;
+          partialFilterExpression?: Record<string, unknown>;
+        }>
+      >();
+
       for (const spec of INDEXES) {
         try {
+          let existing = existingByCollection.get(spec.collection);
+          if (!existing) {
+            try {
+              existing = (await db
+                .collection(spec.collection)
+                .indexes()) as Array<{
+                key: Record<string, unknown>;
+                unique?: boolean;
+                partialFilterExpression?: Record<string, unknown>;
+              }>;
+            } catch (err) {
+              if (isNamespaceNotFound(err)) {
+                existing = [];
+              } else {
+                throw err;
+              }
+            }
+            existingByCollection.set(spec.collection, existing);
+          }
+
+          const wantUnique = Boolean(spec.options?.unique);
+          const wantPartial = JSON.stringify(
+            spec.options?.partialFilterExpression ?? null
+          );
+
+          const alreadyExists = existing.some(
+            (idx) =>
+              sameKey(idx.key, spec.key) &&
+              Boolean(idx.unique) === wantUnique &&
+              JSON.stringify(idx.partialFilterExpression ?? null) === wantPartial
+          );
+
+          if (alreadyExists) continue;
+
           await db
             .collection(spec.collection)
             .createIndex(spec.key, (spec.options ?? {}) as never);
+
+          existing.push({
+            key: spec.key,
+            unique: wantUnique,
+            partialFilterExpression: spec.options
+              ?.partialFilterExpression as Record<string, unknown> | undefined,
+          });
         } catch (error) {
           console.error(
             "[indexes] failed to ensure index on",

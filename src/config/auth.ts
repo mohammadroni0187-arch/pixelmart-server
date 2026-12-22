@@ -22,6 +22,19 @@ export const auth = betterAuth({
     requireEmailVerification: false,
   },
 
+  account: {
+    accountLinking: {
+      enabled: true,
+      trustedProviders: ["google"],
+      // Email/password sign-up does not require email verification here
+      // (`requireEmailVerification: false`), so existing users have
+      // `emailVerified: false`. Google is a trusted provider that verifies
+      // email ownership, so linking on matching verified Google email is safe
+      // and prevents `account_not_linked` while preserving user roles.
+      requireLocalEmailVerified: false,
+    },
+  },
+
   /**
    * Google social login. Credentials are read from the environment and never
    * leave the server — the browser only receives Better Auth's own session
