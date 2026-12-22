@@ -30,6 +30,7 @@ import adminPaymentRoutes from "./modules/admin/payments.routes.js";
 import adminStatsRoutes from "./modules/admin/stats.routes.js";
 import buyerRoutes from "./modules/buyer/buyer.routes.js";
 import aiRoutes from "./modules/ai/ai.routes.js";
+import authConfigRoutes from "./modules/meta/config.routes.js";
 
 
 
@@ -60,6 +61,7 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
+app.use("/api/auth-config", authConfigRoutes);
 app.use("/api/seller-applications", sellerApplicationRoutes);
 app.use("/api/uploads", imageUploadRoutes);
 app.use("/api/seller/uploads", sellerUploadRoutes);
