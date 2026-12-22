@@ -8,6 +8,7 @@ import { toNodeHandler } from "better-auth/node";
 import { auth } from "./config/auth.js";
 import { authenticate } from "./middleware/authenticate.js";
 import { authorize } from "./middleware/authorize.js";
+import { isAllowedOrigin } from "./config/origins.js";
 import sellerApplicationRoutes from "./modules/seller-applications/seller-applications.routes.js";
 import adminSellerApplicationRoutes from "./modules/admin/seller-applications.routes.js";
 import sellerUploadRoutes from "./modules/seller/uploads.routes.js";
@@ -20,6 +21,15 @@ import cartRoutes from "./modules/cart/cart.routes.js";
 import orderRoutes from "./modules/orders/orders.routes.js";
 import paymentRoutes from "./modules/payments/payments.routes.js";
 import stripePaymentRoutes from "./modules/payments/stripe.routes.js";
+import reviewRoutes from "./modules/reviews/reviews.routes.js";
+import sellerReviewRoutes from "./modules/seller/reviews.routes.js";
+import adminReviewRoutes from "./modules/admin/reviews.routes.js";
+import adminUserRoutes from "./modules/admin/users.routes.js";
+import adminOrderRoutes from "./modules/admin/orders.routes.js";
+import adminPaymentRoutes from "./modules/admin/payments.routes.js";
+import adminStatsRoutes from "./modules/admin/stats.routes.js";
+import buyerRoutes from "./modules/buyer/buyer.routes.js";
+import aiRoutes from "./modules/ai/ai.routes.js";
 
 
 
@@ -28,9 +38,11 @@ const app = express();
 
 app.use(helmet());
 
+// Origins come from CLIENT_URL / CLIENT_ORIGINS so a deployed frontend can talk
+// to this API. `credentials: true` is required for Better Auth cookies.
 app.use(
   cors({
-    origin: "http://localhost:3000",
+    origin: isAllowedOrigin,
     credentials: true,
   })
 );
@@ -57,6 +69,15 @@ app.use("/api/admin/products", adminProductRoutes);
 app.use("/api/products", publicProductRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/reviews", reviewRoutes);
+app.use("/api/seller/reviews", sellerReviewRoutes);
+app.use("/api/buyer", buyerRoutes);
+app.use("/api/admin/users", adminUserRoutes);
+app.use("/api/admin/orders", adminOrderRoutes);
+app.use("/api/admin/payments", adminPaymentRoutes);
+app.use("/api/admin/stats", adminStatsRoutes);
+app.use("/api/admin/reviews", adminReviewRoutes);
+app.use("/api/ai", aiRoutes);
 app.use("/api/payments/stripe", stripePaymentRoutes);
 app.use("/api/payments/sslcommerz", paymentRoutes);
 
