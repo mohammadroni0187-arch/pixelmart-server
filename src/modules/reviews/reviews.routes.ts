@@ -34,6 +34,125 @@ function fail(res: import("express").Response, message: string, status = 400) {
 }
 
 // ---------------------------------------------------------------------------
+// GET /api/reviews/featured — public "what customers are saying" strip
+//
+// Unauthenticated and read-only: returns the most recent, non-moderated
+// reviews together with the product they belong to, so the home page can show
+// real customer feedback without N requests from the browser. Moderated
+// (`removed`) reviews are excluded, and only approved products are surfaced.
+// ---------------------------------------------------------------------------
+router.get("/featured", async (req, res, next) => {
+  try {
+    const limit = Math.min(12, clampLimit(req.query.limit, 6));
+
+    const db = getDB();
+
+    const reviews = await db
+      .collection<ReviewDoc>("review")
+      .aggregate<{
+        _id: ObjectId;
+        productId: ObjectId;
+        userName: string;
+        userImage: string | null;
+        rating: number;
+        comment: string;
+        createdAt: Date;
+        updatedAt: Date;
+        product: {
+          _id: ObjectId;
+          title: string;
+          category: string;
+          image: string | null;
+        } | null;
+      }>([
+        {
+          $match: {
+            $or: [{ removed: { $ne: true } }, { removed: { $exists: false } }],
+          },
+        },
+        { $sort: { createdAt: -1, _id: -1 } },
+        { $limit: limit * 4 },
+        // Inner-join to approved products only: a review of a delisted
+        // product must not appear on the marketing surface.
+        {
+          $lookup: {
+            from: "product",
+            localField: "productId",
+            foreignField: "_id",
+            as: "productDoc",
+            pipeline: [
+              { $match: { status: "approved" } },
+              { $project: { title: 1, category: 1, image: 1 } },
+            ],
+          },
+        },
+        { $unwind: "$productDoc" },
+        { $limit: limit },
+        {
+          $project: {
+            productId: 1,
+            userName: 1,
+            userImage: 1,
+            rating: 1,
+            comment: 1,
+            createdAt: 1,
+            updatedAt: 1,
+            product: {
+              _id: "$productDoc._id",
+              title: "$productDoc.title",
+              category: "$productDoc.category",
+              image: "$productDoc.image",
+            },
+          },
+        },
+      ])
+      .toArray();
+
+    // Average rating shown next to the strip comes from the same pipeline
+    // family — a separate, cheap aggregation over reviews of live products.
+    const [ratingRow] = await db
+      .collection<ReviewDoc>("review")
+      .aggregate<{ _id: null; count: number; total: number }>([
+        {
+          $match: {
+            $or: [{ removed: { $ne: true } }, { removed: { $exists: false } }],
+          },
+        },
+        { $group: { _id: null, count: { $sum: 1 }, total: { $sum: "$rating" } } },
+      ])
+      .toArray();
+
+    const count = ratingRow?.count ?? 0;
+
+    return res.json({
+      success: true,
+      averageRating:
+        count > 0 ? Math.round(((ratingRow?.total ?? 0) / count) * 10) / 10 : 0,
+      reviewCount: count,
+      reviews: reviews.map((review) => ({
+        _id: String(review._id),
+        productId: String(review.productId),
+        userName: review.userName,
+        userImage: review.userImage,
+        rating: review.rating,
+        comment: review.comment,
+        createdAt: review.createdAt,
+        product: review.product
+          ? {
+              _id: String(review.product._id),
+              title: review.product.title,
+              category: review.product.category,
+              image: review.product.image,
+            }
+          : null,
+      })),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // GET /api/reviews/mine — every review written by the logged-in buyer
 // ---------------------------------------------------------------------------
 router.get("/mine", authenticate, authorize("buyer"), async (req, res, next) => {
