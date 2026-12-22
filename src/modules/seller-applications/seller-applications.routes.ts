@@ -5,6 +5,54 @@ import { authenticate } from "../../middleware/authenticate.js";
 
 const router = Router();
 
+// ---------------------------------------------------------------------------
+// GET /api/seller-applications/mine — the caller's own application status
+//
+// Buyers need this to render the "Become a Seller" page state (Pending /
+// Approved / Rejected) and to know whether they may apply again. Scoped to the
+// session identity so one applicant can never read another's application.
+// ---------------------------------------------------------------------------
+router.get("/mine", authenticate, async (req, res) => {
+  try {
+    const user = res.locals.authUser;
+
+    const application = await getDB()
+      .collection("sellerApplication")
+      .find({ userId: user.id })
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(1)
+      .next();
+
+    // A user whose role is already `seller` has been approved at some point,
+    // even if their application document was archived.
+    const isSeller = user.role === "seller";
+
+    return res.json({
+      success: true,
+      isSeller,
+      hasPendingApplication: application?.status === "pending",
+      application: application
+        ? {
+            _id: String(application._id),
+            storeName: application.storeName,
+            description: application.description,
+            status: application.status,
+            rejectionReason: application.rejectionReason ?? null,
+            createdAt: application.createdAt,
+            reviewedAt: application.reviewedAt ?? null,
+          }
+        : null,
+    });
+  } catch (error) {
+    console.error("Seller application status error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to load your seller application",
+    });
+  }
+});
+
 router.post("/", authenticate, async (req, res) => {
   try {
     const user = res.locals.authUser;
@@ -42,14 +90,8 @@ router.post("/", authenticate, async (req, res) => {
 
     const applications = getDB().collection("sellerApplication");
 
-    await applications.createIndex(
-      { userId: 1 },
-      {
-        unique: true,
-        partialFilterExpression: { status: "pending" },
-      }
-    );
-
+    // The unique partial index on {userId} where status:"pending" is created
+    // once at startup (see src/config/indexes.ts) — not on every request.
     const existingApplication = await applications.findOne({
       userId: user.id,
       status: "pending",

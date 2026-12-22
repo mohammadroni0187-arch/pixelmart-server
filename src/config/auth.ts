@@ -2,8 +2,10 @@
 import { betterAuth } from "better-auth";
 import { APIError } from "better-auth/api";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
+import { ObjectId } from "mongodb";
 import { mongoClient, getDB } from "./db.js";
 import { validateOptionalImageUrl } from "../lib/image.js";
+import { getTrustedOrigins } from "./origins.js";
 
 export const auth = betterAuth({
   appName: "PixelMart",
@@ -19,6 +21,29 @@ export const auth = betterAuth({
     enabled: true,
     requireEmailVerification: false,
   },
+
+  /**
+   * Google social login. Credentials are read from the environment and never
+   * leave the server — the browser only receives Better Auth's own session
+   * cookie, not the OAuth client secret.
+   *
+   * The redirect URI must be registered in Google Cloud Console as
+   *   {BETTER_AUTH_URL}/api/auth/callback/google
+   * When either variable is missing the provider is omitted entirely, so the
+   * client simply hides the "Continue with Google" button instead of failing.
+   */
+  ...(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET
+    ? {
+        socialProviders: {
+          google: {
+            clientId: process.env.GOOGLE_CLIENT_ID,
+            clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+            // Scope keeps the profile photo so Google users get an avatar.
+            scope: ["openid", "email", "profile"],
+          },
+        },
+      }
+    : {}),
 
   user: {
     additionalFields: {
@@ -44,6 +69,41 @@ export const auth = betterAuth({
    * be stored, even when the auth endpoints are called directly.
    */
   databaseHooks: {
+    /**
+     * Blocks session creation for accounts an admin has blocked. This runs on
+     * every sign-in path (email/password AND Google OAuth) at the database
+     * layer, so a blocked account cannot obtain a fresh session even if it
+     * calls Better Auth directly — independent of the Express middleware.
+     *
+     * Note: this only guards NEW sessions. Already-issued sessions are
+     * rejected on every API request by `middleware/authenticate.ts`.
+     */
+    session: {
+      create: {
+        before: async (session) => {
+          const userId = session.userId;
+          if (typeof userId !== "string" || userId === "") return;
+
+          // The MongoDB adapter stores `_id` as an ObjectId while Better Auth
+          // exposes ids as strings, so match either representation.
+          const filter = ObjectId.isValid(userId)
+            ? { _id: { $in: [userId, new ObjectId(userId)] } }
+            : { _id: userId };
+
+          const user = await getDB()
+            .collection<{ _id: ObjectId | string; isBlocked?: boolean }>("user")
+            .findOne(filter, { projection: { isBlocked: 1 } });
+
+          if (user?.isBlocked === true) {
+            throw new APIError("FORBIDDEN", {
+              message: "Your account has been blocked",
+              code: "ACCOUNT_BLOCKED",
+            });
+          }
+        },
+      },
+    },
+
     user: {
       create: {
         before: async (user) => {
@@ -81,5 +141,7 @@ export const auth = betterAuth({
     },
   },
 
-  trustedOrigins: ["http://localhost:3000"],
+  // Same origin list as the CORS middleware — configured via CLIENT_URL /
+  // CLIENT_ORIGINS so production deployments work without code changes.
+  trustedOrigins: getTrustedOrigins(),
 });

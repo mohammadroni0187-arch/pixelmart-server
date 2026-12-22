@@ -60,9 +60,18 @@ router.patch("/:id/approve", async (req, res, next) => {
         throw new Error("APPLICATION_NOT_FOUND");
       }
 
+      // Match the applicant by their immutable user id (the application stores
+      // `userId`). Email is only a fallback for legacy rows: an applicant who
+      // changed their email after applying must still be promoted correctly.
+      const applicantId =
+        typeof application.userId === "string" &&
+        ObjectId.isValid(application.userId)
+          ? new ObjectId(application.userId)
+          : null;
+
       const userUpdate = await users.updateOne(
         {
-          email: application.email,
+          ...(applicantId ? { _id: applicantId } : { email: application.email }),
           role: "buyer",
         },
         {
