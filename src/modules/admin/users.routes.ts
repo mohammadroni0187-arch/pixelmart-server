@@ -292,8 +292,11 @@ router.patch("/:id/block", async (req, res, next) => {
     );
 
     // Revoke existing sessions immediately so a blocked user loses access
-    // without waiting for their current session to expire.
-    await db.collection("session").deleteMany({ userId: String(userId) });
+    // without waiting for their current session to expire. The MongoDB adapter
+    // may store `userId` as either an ObjectId or a string.
+    await db.collection("session").deleteMany({
+      userId: { $in: [String(userId), userId] } as never,
+    });
 
     return res.json({
       success: true,
