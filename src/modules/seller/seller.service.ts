@@ -37,13 +37,23 @@ export interface SellerProductDoc {
   _id: ObjectId;
   sellerId: string;
   title: string;
+  /** One-line summary shown on cards and meta descriptions. */
+  shortDescription?: string;
   description: string;
   price: number;
+  /** Optional sale price. Must be lower than `price` when present. */
+  discountPrice?: number;
   currency: string;
   category: string;
   tags: string[];
   /** Optional public thumbnail URL (rendered with category-art fallback). */
   image?: string | null;
+  /** Optional gallery of public preview screenshots. */
+  previewImages?: string[];
+  /** Digital asset type, e.g. "zip", "pdf", "fig". */
+  fileType?: string;
+  /** Human-readable size, e.g. "4.2 MB". */
+  fileSize?: string;
   fileId: ObjectId;
   status: string;
   totalSales?: number;
@@ -196,110 +206,199 @@ function resolveSoldAt(order: SellerOrderDoc): Date {
 }
 
 /**
- * Loads every paid order containing at least one item sold by `sellerId` and
- * builds the seller's real sales ledger plus per-product aggregates.
+ * Same fallback chain as `resolveSoldAt`, but for an aggregated row where the
+ * date fields were projected to the top level instead of a `payment` object.
+ */
+function resolveRowSoldAt(row: {
+  soldAt?: Date;
+  updatedAt: Date;
+  createdAt: Date;
+}): Date {
+  if (row.soldAt instanceof Date && !Number.isNaN(row.soldAt.getTime())) {
+    return row.soldAt;
+  }
+  if (row.updatedAt instanceof Date) return row.updatedAt;
+  if (row.createdAt instanceof Date) return row.createdAt;
+  return new Date(0);
+}
+
+/**
+ * Loads the seller's real sales ledger.
+ *
+ * The heavy lifting — filtering paid orders that contain this seller's items,
+ * dropping line items belonging to other sellers, de-duplicating repeated
+ * snapshots of the same line, and deriving revenue totals — is done by a
+ * MongoDB aggregation pipeline so the database only ships the seller's own
+ * rows. The remaining JavaScript only formats those rows and splits the
+ * commission; it never scans or reduces another seller's data.
  */
 export async function getSellerSales(sellerId: string): Promise<SellerSalesResult> {
-  const orders = await getDB()
-    .collection<SellerOrderDoc>("order")
-    .find(
-      {
+  const db = getDB();
+  const orders = db.collection<SellerOrderDoc>("order");
+
+  /**
+   * Shared prefix of both pipelines: paid orders containing this seller's
+   * items -> keep only this seller's line items -> resolve the price to
+   * integer cents -> order newest-first -> drop duplicate line snapshots
+   * (same order + same product counted once).
+   */
+  const basePipeline = [
+    {
+      $match: {
         orderStatus: "paid",
         paymentStatus: "paid",
         "items.sellerId": sellerId,
       },
-      {
-        projection: {
-          _id: 1,
-          tranId: 1,
-          items: 1,
-          paymentProvider: 1,
-          payment: 1,
-          createdAt: 1,
-          updatedAt: 1,
+    },
+    {
+      $project: {
+        tranId: 1,
+        paymentProvider: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        soldAt: { $ifNull: ["$payment.validatedAt", "$updatedAt"] },
+        items: {
+          $filter: {
+            input: { $ifNull: ["$items", []] },
+            as: "item",
+            cond: { $eq: ["$$item.sellerId", sellerId] },
+          },
         },
-      }
-    )
-    .sort({ "payment.validatedAt": -1, createdAt: -1, _id: -1 })
-    .toArray();
+      },
+    },
+    { $unwind: "$items" },
+    {
+      $addFields: {
+        priceCentsResolved: {
+          $ifNull: [
+            "$items.priceCents",
+            { $round: [{ $multiply: [{ $ifNull: ["$items.price", 0] }, 100] }] },
+          ],
+        },
+      },
+    },
+    { $sort: { soldAt: -1, createdAt: -1, _id: -1 } },
+    {
+      $group: {
+        _id: { orderId: "$_id", productId: "$items.productId" },
+        row: { $first: "$$ROOT" },
+      },
+    },
+    { $replaceRoot: { newRoot: "$row" } },
+  ] as Record<string, unknown>[];
+
+  interface SellerSaleRow {
+    _id: ObjectId;
+    tranId: string;
+    paymentProvider?: string;
+    createdAt: Date;
+    updatedAt: Date;
+    soldAt?: Date;
+    priceCentsResolved: number;
+    items: SellerOrderItemDoc;
+  }
+
+  const [rows, totals] = await Promise.all([
+    // allowDiskUse keeps the sort-before-group safe for very large sellers.
+    orders
+      .aggregate<SellerSaleRow>(basePipeline, { allowDiskUse: true })
+      .toArray(),
+
+    // Summary computed entirely inside MongoDB: distinct order count plus
+    // gross revenue of this seller's line items.
+    orders
+      .aggregate<{ _id: null; grossCents: number; totalOrders: number }>(
+        [
+          ...basePipeline,
+          {
+            $group: {
+              _id: null,
+              grossCents: { $sum: "$priceCentsResolved" },
+              orderIds: { $addToSet: "$_id" },
+            },
+          },
+          {
+            $project: {
+              _id: 1,
+              grossCents: 1,
+              totalOrders: { $size: "$orderIds" },
+            },
+          },
+        ],
+        { allowDiskUse: true }
+      )
+      .toArray(),
+  ]);
 
   const sales: SellerSale[] = [];
   const productSales = new Map<string, ProductSalesSummary>();
   const orderIds = new Set<string>();
-  const seenOrderItems = new Set<string>();
 
-  let grossRevenueCents = 0;
+  for (const row of rows) {
+    const orderId = String(row._id);
+    const productId = String(row.items.productId);
+    const priceCents = resolveItemPriceCents({
+      ...row.items,
+      priceCents: row.priceCentsResolved,
+    });
+    const split = splitRevenueCents(priceCents);
+    const currency =
+      typeof row.items.currency === "string" && row.items.currency.trim() !== ""
+        ? row.items.currency.trim().toUpperCase()
+        : "USD";
 
-  for (const order of orders) {
-    if (!Array.isArray(order.items)) continue;
+    orderIds.add(orderId);
 
-    for (const item of order.items) {
-      if (item.sellerId !== sellerId) continue;
+    sales.push({
+      orderId,
+      tranId: row.tranId,
+      productId,
+      title: row.items.title,
+      category: row.items.category,
+      price: centsToAmount(priceCents),
+      priceCents,
+      currency,
+      grossCents: split.grossCents,
+      commissionCents: split.commissionCents,
+      sellerEarningsCents: split.sellerEarningsCents,
+      gross: centsToAmount(split.grossCents),
+      commission: centsToAmount(split.commissionCents),
+      sellerEarnings: centsToAmount(split.sellerEarningsCents),
+      soldAt: resolveRowSoldAt(row),
+      paymentProvider:
+        typeof row.paymentProvider === "string" ? row.paymentProvider : "stripe",
+    });
 
-      const orderId = String(order._id);
-      const productId = String(item.productId);
-      // Guard against malformed duplicate snapshots of the same line item.
-      const lineKey = `${orderId}:${productId}`;
-      if (seenOrderItems.has(lineKey)) continue;
-      seenOrderItems.add(lineKey);
-
-      const priceCents = resolveItemPriceCents(item);
-      const split = splitRevenueCents(priceCents);
-      const currency =
-        typeof item.currency === "string" && item.currency.trim() !== ""
-          ? item.currency.trim().toUpperCase()
-          : "USD";
-
-      orderIds.add(orderId);
-      grossRevenueCents += split.grossCents;
-
-      sales.push({
-        orderId,
-        tranId: order.tranId,
-        productId,
-        title: item.title,
-        category: item.category,
-        price: centsToAmount(priceCents),
-        priceCents,
-        currency,
-        grossCents: split.grossCents,
-        commissionCents: split.commissionCents,
-        sellerEarningsCents: split.sellerEarningsCents,
-        gross: centsToAmount(split.grossCents),
-        commission: centsToAmount(split.commissionCents),
-        sellerEarnings: centsToAmount(split.sellerEarningsCents),
-        soldAt: resolveSoldAt(order),
-        paymentProvider:
-          typeof order.paymentProvider === "string"
-            ? order.paymentProvider
-            : "stripe",
-      });
-
-      const existing = productSales.get(productId) ?? {
-        units: 0,
-        grossCents: 0,
-        commissionCents: 0,
-        sellerEarningsCents: 0,
-      };
-      existing.units += 1;
-      existing.grossCents += split.grossCents;
-      existing.commissionCents += split.commissionCents;
-      existing.sellerEarningsCents += split.sellerEarningsCents;
-      productSales.set(productId, existing);
-    }
+    const existing = productSales.get(productId) ?? {
+      units: 0,
+      grossCents: 0,
+      commissionCents: 0,
+      sellerEarningsCents: 0,
+    };
+    existing.units += 1;
+    existing.grossCents += split.grossCents;
+    existing.commissionCents += split.commissionCents;
+    existing.sellerEarningsCents += split.sellerEarningsCents;
+    productSales.set(productId, existing);
   }
 
-  const totals = splitRevenueCents(grossRevenueCents);
+  // Prefer the DB-computed total; fall back to the ledger if the totals
+  // pipeline returned nothing (no sales at all).
+  const grossRevenueCents =
+    totals[0]?.grossCents ??
+    sales.reduce((sum, sale) => sum + sale.grossCents, 0);
+  const totalOrders = totals[0]?.totalOrders ?? orderIds.size;
 
+  const summaryTotal = splitRevenueCents(grossRevenueCents);
   const summary: SellerSalesSummary = {
-    totalOrders: orderIds.size,
+    totalOrders,
     totalSales: sales.length,
-    grossRevenueCents: totals.grossCents,
-    commissionCents: totals.commissionCents,
-    sellerEarningsCents: totals.sellerEarningsCents,
-    grossRevenue: centsToAmount(totals.grossCents),
-    commission: centsToAmount(totals.commissionCents),
-    sellerEarnings: centsToAmount(totals.sellerEarningsCents),
+    grossRevenueCents: summaryTotal.grossCents,
+    commissionCents: summaryTotal.commissionCents,
+    sellerEarningsCents: summaryTotal.sellerEarningsCents,
+    grossRevenue: centsToAmount(summaryTotal.grossCents),
+    commission: centsToAmount(summaryTotal.commissionCents),
+    sellerEarnings: centsToAmount(summaryTotal.sellerEarningsCents),
     currency: "USD",
   };
 
@@ -387,12 +486,19 @@ export function serializeSellerProduct(
   return {
     _id: String(product._id),
     title: product.title,
+    shortDescription: product.shortDescription ?? null,
     description: product.description,
     price: product.price,
+    discountPrice: product.discountPrice ?? null,
     currency: product.currency || "USD",
     category: product.category,
     tags: Array.isArray(product.tags) ? product.tags : [],
     image: product.image ?? null,
+    previewImages: Array.isArray(product.previewImages)
+      ? product.previewImages
+      : [],
+    fileType: product.fileType ?? null,
+    fileSize: product.fileSize ?? null,
     status: product.status,
     rejectionReason: product.rejectionReason ?? null,
     totalSales: unitsSold,

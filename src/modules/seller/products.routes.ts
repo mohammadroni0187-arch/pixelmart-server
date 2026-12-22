@@ -78,6 +78,83 @@ function validateCategory(raw: unknown): Parsed<string> {
   return { ok: true, value: raw.trim() };
 }
 
+/** Optional one-line summary shown on product cards. */
+function validateShortDescription(raw: unknown): Parsed<string | undefined> {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== "string" || raw.trim().length > 160) {
+    return fail("Short description must be at most 160 characters");
+  }
+  return { ok: true, value: raw.trim() };
+}
+
+/**
+ * Optional discount price. When provided it must be a valid price strictly
+ * below the regular price — otherwise the "discount" would be meaningless or
+ * would let a seller advertise a higher price as a sale.
+ */
+function validateDiscountPrice(
+  raw: unknown,
+  regularPrice: number
+): Parsed<number | undefined> {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, value: undefined };
+  }
+
+  const parsed = typeof raw === "string" ? Number(raw) : raw;
+  if (typeof parsed !== "number" || !Number.isFinite(parsed)) {
+    return fail("Discount price must be a number");
+  }
+  if (parsed < MIN_PRICE || parsed > MAX_PRICE) {
+    return fail(`Discount price must be between $${MIN_PRICE} and $${MAX_PRICE}`);
+  }
+
+  const rounded = Math.round(parsed * 100) / 100;
+  if (rounded >= regularPrice) {
+    return fail("Discount price must be lower than the regular price");
+  }
+
+  return { ok: true, value: rounded };
+}
+
+function validateFileType(raw: unknown): Parsed<string | undefined> {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== "string" || raw.trim().length > 20) {
+    return fail("Invalid file type");
+  }
+  return { ok: true, value: raw.trim().toLowerCase() };
+}
+
+function validateFileSize(raw: unknown): Parsed<string | undefined> {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, value: undefined };
+  }
+  if (typeof raw !== "string" || raw.trim().length > 30) {
+    return fail("Invalid file size");
+  }
+  return { ok: true, value: raw.trim() };
+}
+
+/** Optional gallery of public preview image URLs (max 6). */
+function validatePreviewImages(raw: unknown): Parsed<string[] | undefined> {
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+
+  if (!Array.isArray(raw)) return fail("previewImages must be an array");
+  if (raw.length > 6) return fail("Provide at most 6 preview images");
+
+  const urls: string[] = [];
+  for (const entry of raw) {
+    const result = validateOptionalImageUrl(entry);
+    if (!result.ok) return fail(result.message);
+    if (result.value) urls.push(result.value);
+  }
+
+  return { ok: true, value: urls };
+}
+
 function validateTags(raw: unknown): Parsed<string[]> {
   if (
     !Array.isArray(raw) ||
@@ -143,8 +220,20 @@ async function loadFilesByIds(
 router.post("/", async (req, res, next) => {
   try {
     const user = res.locals.authUser;
-    const { title, description, price, category, tags, uploadId, image } =
-      req.body ?? {};
+    const {
+      title,
+      description,
+      price,
+      category,
+      tags,
+      uploadId,
+      image,
+      shortDescription,
+      discountPrice,
+      fileType,
+      fileSize,
+      previewImages,
+    } = req.body ?? {};
 
     const titleResult = validateTitle(title);
     if (!titleResult.ok) {
@@ -163,11 +252,49 @@ router.post("/", async (req, res, next) => {
       return res.status(400).json({ success: false, message: priceResult.message });
     }
 
+    const discountResult = validateDiscountPrice(
+      discountPrice,
+      priceResult.value
+    );
+    if (!discountResult.ok) {
+      return res
+        .status(400)
+        .json({ success: false, message: discountResult.message });
+    }
+
     const categoryResult = validateCategory(category);
     if (!categoryResult.ok) {
       return res
         .status(400)
         .json({ success: false, message: categoryResult.message });
+    }
+
+    const shortDescriptionResult = validateShortDescription(shortDescription);
+    if (!shortDescriptionResult.ok) {
+      return res
+        .status(400)
+        .json({ success: false, message: shortDescriptionResult.message });
+    }
+
+    const fileTypeResult = validateFileType(fileType);
+    if (!fileTypeResult.ok) {
+      return res
+        .status(400)
+        .json({ success: false, message: fileTypeResult.message });
+    }
+
+    const fileSizeResult = validateFileSize(fileSize);
+    if (!fileSizeResult.ok) {
+      return res
+        .status(400)
+        .json({ success: false, message: fileSizeResult.message });
+    }
+
+    const previewResult = validatePreviewImages(previewImages);
+    if (!previewResult.ok) {
+      return res
+        .status(400)
+        .json({ success: false, message: previewResult.message });
     }
 
     const tagsResult = validateTags(tags);
@@ -223,6 +350,21 @@ router.post("/", async (req, res, next) => {
       title: titleResult.value,
       description: descriptionResult.value,
       price: priceResult.value,
+      ...(discountResult.value !== undefined
+        ? { discountPrice: discountResult.value }
+        : {}),
+      ...(shortDescriptionResult.value !== undefined
+        ? { shortDescription: shortDescriptionResult.value }
+        : {}),
+      ...(fileTypeResult.value !== undefined
+        ? { fileType: fileTypeResult.value }
+        : {}),
+      ...(fileSizeResult.value !== undefined
+        ? { fileSize: fileSizeResult.value }
+        : {}),
+      ...(previewResult.value !== undefined
+        ? { previewImages: previewResult.value }
+        : {}),
       currency: "USD",
       category: categoryResult.value,
       tags: tagsResult.value,
@@ -421,10 +563,71 @@ router.patch("/:id", async (req, res, next) => {
     const updates: Partial<
       Pick<
         SellerProductDoc,
-        "title" | "description" | "price" | "category" | "tags" | "image"
+        | "title"
+        | "description"
+        | "price"
+        | "category"
+        | "tags"
+        | "image"
+        | "shortDescription"
+        | "discountPrice"
+        | "fileType"
+        | "fileSize"
+        | "previewImages"
       >
     > = {};
     let providedFields = 0;
+
+    // The regular price is needed to validate an incoming discount price, so
+    // resolve it first (from the request when given, otherwise from the row).
+    const priceForDiscount =
+      body.price !== undefined ? Number(body.price) : product.price;
+
+    if (body.shortDescription !== undefined) {
+      const result = validateShortDescription(body.shortDescription);
+      if (!result.ok) {
+        return res.status(400).json({ success: false, message: result.message });
+      }
+      if (result.value !== undefined) updates.shortDescription = result.value;
+      else updates.shortDescription = undefined;
+      providedFields += 1;
+    }
+
+    if (body.discountPrice !== undefined) {
+      const result = validateDiscountPrice(body.discountPrice, priceForDiscount);
+      if (!result.ok) {
+        return res.status(400).json({ success: false, message: result.message });
+      }
+      updates.discountPrice = result.value;
+      providedFields += 1;
+    }
+
+    if (body.fileType !== undefined) {
+      const result = validateFileType(body.fileType);
+      if (!result.ok) {
+        return res.status(400).json({ success: false, message: result.message });
+      }
+      updates.fileType = result.value;
+      providedFields += 1;
+    }
+
+    if (body.fileSize !== undefined) {
+      const result = validateFileSize(body.fileSize);
+      if (!result.ok) {
+        return res.status(400).json({ success: false, message: result.message });
+      }
+      updates.fileSize = result.value;
+      providedFields += 1;
+    }
+
+    if (body.previewImages !== undefined) {
+      const result = validatePreviewImages(body.previewImages);
+      if (!result.ok) {
+        return res.status(400).json({ success: false, message: result.message });
+      }
+      updates.previewImages = result.value;
+      providedFields += 1;
+    }
 
     if (body.title !== undefined) {
       const result = validateTitle(body.title);
@@ -487,8 +690,33 @@ router.patch("/:id", async (req, res, next) => {
       });
     }
 
+    // Normalise "clear this optional field" into an explicit $unset so a
+    // blank short description or discount price actually disappears.
+    const unsetFields: Record<string, ""> = {};
+    let clearedOptionalField = false;
+    for (const key of [
+      "shortDescription",
+      "discountPrice",
+      "fileType",
+      "fileSize",
+      "previewImages",
+    ] as const) {
+      if (key in updates && updates[key] === undefined) {
+        unsetFields[key] = "";
+        delete updates[key];
+        // Removing a previously-published optional value IS a content change.
+        if (product[key] !== undefined) clearedOptionalField = true;
+      }
+    }
+
     const currentTags = Array.isArray(product.tags) ? product.tags : [];
+    const currentPreviews = Array.isArray(product.previewImages)
+      ? product.previewImages
+      : [];
+    const nextPreviews = updates.previewImages ?? currentPreviews;
+
     const changed =
+      clearedOptionalField ||
       (updates.title !== undefined && updates.title !== product.title) ||
       (updates.description !== undefined &&
         updates.description !== product.description) ||
@@ -498,7 +726,18 @@ router.patch("/:id", async (req, res, next) => {
         (updates.tags.length !== currentTags.length ||
           updates.tags.some((tag, index) => tag !== currentTags[index]))) ||
       (updates.image !== undefined &&
-        updates.image !== (product.image ?? null));
+        updates.image !== (product.image ?? null)) ||
+      (updates.shortDescription !== undefined &&
+        updates.shortDescription !== (product.shortDescription ?? undefined)) ||
+      (updates.discountPrice !== undefined &&
+        updates.discountPrice !== (product.discountPrice ?? undefined)) ||
+      (updates.fileType !== undefined &&
+        updates.fileType !== (product.fileType ?? undefined)) ||
+      (updates.fileSize !== undefined &&
+        updates.fileSize !== (product.fileSize ?? undefined)) ||
+      (updates.previewImages !== undefined &&
+        (nextPreviews.length !== currentPreviews.length ||
+          nextPreviews.some((url, index) => url !== currentPreviews[index])));
 
     const setFields: Record<string, unknown> = {
       ...updates,
@@ -510,13 +749,20 @@ router.patch("/:id", async (req, res, next) => {
       setFields.status = "pending";
     }
 
+    // A content change also clears the previous admin decision so the row
+    // returns to the pending queue for re-review.
+    const $unset: Record<string, ""> = { ...unsetFields };
+    if (changed) {
+      $unset.rejectionReason = "";
+      $unset.reviewedBy = "";
+      $unset.reviewedAt = "";
+    }
+
     const updated = await productCol.findOneAndUpdate(
       { _id: productId, sellerId: user.id },
       {
         $set: setFields,
-        ...(changed
-          ? { $unset: { rejectionReason: "", reviewedBy: "", reviewedAt: "" } }
-          : {}),
+        ...(Object.keys($unset).length > 0 ? { $unset } : {}),
       },
       { returnDocument: "after" }
     );

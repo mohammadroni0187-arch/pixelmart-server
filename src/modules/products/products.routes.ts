@@ -15,11 +15,16 @@ export const PUBLIC_PRODUCT_PROJECTION = {
   _id: 1,
   sellerId: 1,
   title: 1,
+  shortDescription: 1,
   description: 1,
   price: 1,
+  discountPrice: 1,
   currency: 1,
   category: 1,
   image: 1,
+  previewImages: 1,
+  fileType: 1,
+  fileSize: 1,
   tags: 1,
   status: 1,
   totalSales: 1,
@@ -30,6 +35,27 @@ export const PUBLIC_PRODUCT_PROJECTION = {
 } as const;
 
 export const OBJECT_ID_PATTERN = /^[a-fA-F0-9]{24}$/;
+
+/** Public seller fields safe to expose on unauthenticated product responses. */
+export interface SellerPublicInfo {
+  id: string;
+  name: string;
+  image: string | null;
+  verified: boolean;
+}
+
+/** Subset of the `user` document needed to build `SellerPublicInfo`. */
+interface SellerUserDoc {
+  _id: ObjectId;
+  name: string;
+  image?: string | null;
+  publicProfile?: {
+    displayName?: string;
+    storeName?: string;
+    avatar?: string | null;
+    verified?: boolean;
+  };
+}
 
 /**
  * Allowed `sort` values → MongoDB sort specs. Sorting always happens
@@ -50,6 +76,21 @@ const MAX_CATEGORY_LENGTH = 50;
 const MAX_PRICE = 10000;
 const MAX_LIMIT = 20;
 const DEFAULT_LIMIT = 12;
+
+/** Digital asset types a seller may declare when publishing a product. */
+export const FILE_TYPES = [
+  "zip",
+  "pdf",
+  "png",
+  "jpg",
+  "webp",
+  "fig",
+  "sketch",
+  "ai",
+  "psd",
+  "mp4",
+  "other",
+] as const;
 
 type Parsed<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -99,6 +140,75 @@ function badRequest(res: Response, message: string) {
   return res.status(400).json({ success: false, message });
 }
 
+/**
+ * Attaches public seller information (store/display name, avatar, verification
+ * badge) to product rows.
+ *
+ * Done as a batch lookup rather than a per-row `$lookup` so a page of 12
+ * products costs exactly one extra indexed query instead of 12. Only public,
+ * non-sensitive fields are copied — never the seller's email or role.
+ */
+async function attachSellerInfo<T extends { sellerId?: unknown }>(
+  db: ReturnType<typeof getDB>,
+  products: T[]
+): Promise<Array<T & { seller: SellerPublicInfo | null }>> {
+  const sellerIds = Array.from(
+    new Set(
+      products
+        .map((product) => product.sellerId)
+        .filter((id): id is string => typeof id === "string" && id !== "")
+    )
+  );
+
+  const objectIds = sellerIds
+    .map((id) => (ObjectId.isValid(id) ? new ObjectId(id) : null))
+    .filter((id): id is ObjectId => id !== null);
+
+  const sellers =
+    objectIds.length === 0
+      ? []
+      : await db
+          .collection<SellerUserDoc>("user")
+          .find(
+            { _id: { $in: objectIds } as never },
+            {
+              projection: {
+                name: 1,
+                image: 1,
+                "publicProfile.displayName": 1,
+                "publicProfile.storeName": 1,
+                "publicProfile.avatar": 1,
+                "publicProfile.verified": 1,
+              },
+            }
+          )
+          .toArray();
+
+  const sellerById = new Map(
+    sellers.map((seller) => [
+      String(seller._id),
+      {
+        id: String(seller._id),
+        name:
+          seller.publicProfile?.displayName ||
+          seller.publicProfile?.storeName ||
+          seller.name ||
+          "Creator",
+        image: seller.publicProfile?.avatar ?? seller.image ?? null,
+        verified: seller.publicProfile?.verified === true,
+      } satisfies SellerPublicInfo,
+    ])
+  );
+
+  return products.map((product) => ({
+    ...product,
+    seller:
+      typeof product.sellerId === "string"
+        ? (sellerById.get(product.sellerId) ?? null)
+        : null,
+  }));
+}
+
 router.get("/", async (req, res, next) => {
   try {
     const search = boundedString(req.query.search, MAX_SEARCH_LENGTH);
@@ -136,6 +246,37 @@ router.get("/", async (req, res, next) => {
       return badRequest(res, "minPrice cannot be greater than maxPrice.");
     }
 
+    // Rating filter: minimum average rating (1–5).
+    const minRatingRaw = firstString(req.query.minRating);
+    let minRating: number | undefined;
+    if (minRatingRaw !== undefined) {
+      const parsed = Number(minRatingRaw);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 5) {
+        return badRequest(res, "minRating must be between 1 and 5.");
+      }
+      minRating = parsed;
+    }
+
+    // File type filter: must be one of the permitted digital asset types.
+    const fileType = firstString(req.query.fileType);
+    if (fileType && !(FILE_TYPES as readonly string[]).includes(fileType)) {
+      return badRequest(
+        res,
+        `Invalid fileType. Use one of: ${FILE_TYPES.join(", ")}.`
+      );
+    }
+
+    // Discount filter: `onSale=true` returns only products that currently
+    // advertise a sale price lower than the regular price.
+    const onSaleRaw = firstString(req.query.onSale);
+    let onSale = false;
+    if (onSaleRaw !== undefined) {
+      if (!["true", "false", "1", "0"].includes(onSaleRaw.toLowerCase())) {
+        return badRequest(res, "onSale must be 'true' or 'false'.");
+      }
+      onSale = onSaleRaw.toLowerCase() === "true" || onSaleRaw === "1";
+    }
+
     // Only approved products are publicly visible — pending, rejected or
     // archived products can never appear here, regardless of other params.
     const filter: Record<string, unknown> = {
@@ -144,6 +285,25 @@ router.get("/", async (req, res, next) => {
 
     if (category) {
       filter.category = category;
+    }
+
+    if (fileType) {
+      filter.fileType = fileType;
+    }
+
+    if (minRating !== undefined) {
+      // Products that have never been rated store 0, so a rating filter must
+      // exclude them explicitly rather than relying on a missing field.
+      filter.averageRating = { $gte: minRating };
+    }
+
+    if (onSale) {
+      // A sale price is only a discount when it is strictly below the
+      // regular price. `$expr` compares the two fields; the explicit
+      // `discountPrice` condition excludes rows where the field is missing
+      // (in BSON sort order `null` compares lower than any number).
+      filter.discountPrice = { $exists: true, $ne: null, $gt: 0 };
+      filter.$expr = { $lt: ["$discountPrice", "$price"] };
     }
 
     if (search) {
@@ -163,7 +323,19 @@ router.get("/", async (req, res, next) => {
       const range: Record<string, number> = {};
       if (minPrice !== undefined) range.$gte = minPrice;
       if (maxPrice !== undefined) range.$lte = maxPrice;
-      filter.price = range;
+      // While browsing a sale, the price range must match what the buyer
+      // actually pays — so it filters on the discounted price instead.
+      if (onSale) {
+        filter.discountPrice = {
+          $exists: true,
+          $ne: null,
+          // No explicit lower bound => a sale price must still be positive.
+          ...(range.$gte === undefined ? { $gt: 0 } : {}),
+          ...range,
+        };
+      } else {
+        filter.price = range;
+      }
     }
 
     const db = getDB();
@@ -181,6 +353,8 @@ router.get("/", async (req, res, next) => {
       db.collection("product").countDocuments(filter),
     ]);
 
+    const withSellers = await attachSellerInfo(db, products);
+
     return res.json({
       success: true,
       pagination: {
@@ -189,7 +363,82 @@ router.get("/", async (req, res, next) => {
         limit,
         totalPages: Math.ceil(total / limit),
       },
-      products,
+      products: withSellers,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * GET /api/products/:id/reviews — verified-customer reviews for a product.
+ *
+ * Public and read-only: removed (moderated) reviews are excluded and only
+ * approved products expose their reviews.
+ */
+router.get("/:id/reviews", async (req, res, next) => {
+  try {
+    const { id } = req.params;
+
+    if (!OBJECT_ID_PATTERN.test(id) || !ObjectId.isValid(id)) {
+      return res.status(404).json({
+        success: false,
+        message: "Product not found",
+      });
+    }
+
+    const productId = new ObjectId(id);
+    const db = getDB();
+
+    const product = await db
+      .collection("product")
+      .findOne(
+        { _id: productId, status: "approved" },
+        { projection: { _id: 1, averageRating: 1, reviewCount: 1 } }
+      );
+
+    if (!product) {
+      return res.status(404).json({
+        success: false,
+        message: "Product not found",
+      });
+    }
+
+    const page = positiveInt(req.query.page, 1);
+    const limit = Math.min(50, positiveInt(req.query.limit, 10));
+    const skip = (page - 1) * limit;
+
+    const filter = {
+      productId,
+      $or: [{ removed: { $ne: true } }, { removed: { $exists: false } }],
+    };
+
+    const [reviews, total] = await Promise.all([
+      db
+        .collection("review")
+        .find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      db.collection("review").countDocuments(filter),
+    ]);
+
+    return res.json({
+      success: true,
+      averageRating: product.averageRating ?? 0,
+      reviewCount: product.reviewCount ?? 0,
+      pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      reviews: reviews.map((review) => ({
+        _id: String(review._id),
+        productId: String(review.productId),
+        userName: review.userName,
+        userImage: review.userImage ?? null,
+        rating: review.rating,
+        comment: review.comment,
+        createdAt: review.createdAt,
+        updatedAt: review.updatedAt,
+      })),
     });
   } catch (error) {
     next(error);
@@ -207,8 +456,10 @@ router.get("/:id", async (req, res, next) => {
       });
     }
 
-    const product = await getDB()
-      .collection("product")
+    const db = getDB();
+
+    const product = await db
+      .collection<{ sellerId?: unknown }>("product")
       .findOne(
         {
           _id: new ObjectId(id),
@@ -226,9 +477,11 @@ router.get("/:id", async (req, res, next) => {
       });
     }
 
+    const [withSeller] = await attachSellerInfo(db, [product]);
+
     return res.json({
       success: true,
-      product,
+      product: withSeller,
     });
   } catch (error) {
     next(error);
