@@ -20,6 +20,12 @@ export const auth = betterAuth({
   emailAndPassword: {
     enabled: true,
     requireEmailVerification: false,
+    // Explicit password policy (Better Auth would otherwise fall back to the
+    // same defaults silently). The signup form mirrors MIN_PASSWORD_LENGTH = 8
+    // with its own inline hint, but the server is authoritative: requests that
+    // bypass the UI are rejected here by Better Auth itself.
+    minPasswordLength: 8,
+    maxPasswordLength: 128,
   },
 
   account: {

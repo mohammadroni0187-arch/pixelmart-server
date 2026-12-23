@@ -62,6 +62,7 @@ interface PublicProductDoc {
   title: string;
   category: string;
   price: number;
+  discountPrice?: number | null;
   currency: string;
   image?: string | null;
   status: string;
@@ -74,10 +75,35 @@ const ORDER_PRODUCT_PROJECTION = {
   title: 1,
   category: 1,
   price: 1,
+  discountPrice: 1,
   currency: 1,
   image: 1,
   fileId: 1,
 } as const;
+
+/**
+ * The unit price a buyer actually pays, in integer cents.
+ *
+ * A `discountPrice` only counts when it is a finite number strictly between
+ * zero and the regular price — anything else (missing, null, zero, or not
+ * lower than `price`) falls back to the regular price. Cart subtotals, order
+ * snapshots, Stripe amounts and the checkout summary all derive from this
+ * single helper so the displayed sale price and the charged amount can never
+ * drift apart.
+ */
+export function effectiveUnitPriceCents(product: {
+  price: number;
+  discountPrice?: number | null;
+}): number {
+  const discount = product.discountPrice;
+  const onSale =
+    typeof discount === "number" &&
+    Number.isFinite(discount) &&
+    discount > 0 &&
+    discount < product.price;
+
+  return Math.round((onSale ? discount : product.price) * 100);
+}
 
 export class EmptyCartError extends Error {
   constructor(message = "Your cart has no approved products to order.") {
@@ -233,7 +259,8 @@ export async function createOrderFromCart(buyerId: string): Promise<OrderDoc> {
   }
 
   const items: OrderItemSnapshot[] = approvedProducts.map((product) => {
-    const priceCents = Math.round(product.price * 100);
+    // Charge the advertised sale price when one is active (see helper docs).
+    const priceCents = effectiveUnitPriceCents(product);
     const currency = (product.currency || "USD").trim().toUpperCase();
 
     if (

@@ -4,6 +4,8 @@ import { authorize } from "../../middleware/authorize.js";
 import {
   getSellerOverview,
   getSellerSales,
+  getSellerMonthlySales,
+  getSellerBestSellingProducts,
   serializeSale,
 } from "./seller.service.js";
 
@@ -29,12 +31,18 @@ function positiveInt(raw: unknown, fallback: number): number {
 router.get("/dashboard", async (_req, res, next) => {
   try {
     const user = res.locals.authUser;
-    const salesResult = await getSellerSales(user.id);
+    const [salesResult, monthlySales, bestSellingProducts] = await Promise.all([
+      getSellerSales(user.id),
+      getSellerMonthlySales(user.id),
+      getSellerBestSellingProducts(user.id),
+    ]);
     const overview = await getSellerOverview(user.id, salesResult);
 
     return res.json({
       success: true,
       overview,
+      monthlySales,
+      bestSellingProducts,
       recentSales: salesResult.sales
         .slice(0, RECENT_SALES_LIMIT)
         .map(serializeSale),

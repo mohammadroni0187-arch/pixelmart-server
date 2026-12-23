@@ -7,6 +7,7 @@ import {
   OBJECT_ID_PATTERN,
   PUBLIC_PRODUCT_PROJECTION,
 } from "../products/products.routes.js";
+import { effectiveUnitPriceCents } from "../orders/orders.service.js";
 
 const router = Router();
 
@@ -26,6 +27,7 @@ interface PublicProductDoc {
   title: string;
   description: string;
   price: number;
+  discountPrice?: number | null;
   currency: string;
   category: string;
   image?: string | null;
@@ -148,9 +150,11 @@ router.get("/", async (_req, res, next) => {
       }
     }
 
-    // Sum in integer cents to avoid floating-point rounding drift.
+    // Sum in integer cents to avoid floating-point rounding drift. An active
+    // sale price is what the buyer will actually be charged at checkout, so
+    // the subtotal uses the same effective price as order creation.
     const subtotalCents = items.reduce(
-      (sum, item) => sum + Math.round(item.product.price * 100),
+      (sum, item) => sum + effectiveUnitPriceCents(item.product),
       0
     );
 

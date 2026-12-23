@@ -75,6 +75,9 @@ const INDEXES: IndexSpec[] = [
     },
   },
   { collection: "sellerApplication", key: { status: 1, createdAt: -1 } },
+
+  // --- Buyer download history (paginated, newest first) --------------------
+  { collection: "downloadEvent", key: { userId: 1, downloadedAt: -1 } },
 ];
 
 let ensurePromise: Promise<void> | null = null;

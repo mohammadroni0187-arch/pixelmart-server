@@ -49,12 +49,19 @@ interface SellerUserDoc {
   _id: ObjectId;
   name: string;
   image?: string | null;
+  bio?: string | null;
+  role?: string;
   publicProfile?: {
     displayName?: string;
     storeName?: string;
     avatar?: string | null;
     verified?: boolean;
   };
+}
+
+interface FeaturedCreatorRow {
+  _id: string;
+  productCount: number;
 }
 
 /**
@@ -371,6 +378,41 @@ router.get("/", async (req, res, next) => {
 });
 
 /**
+ * GET /api/products/featured — the homepage "Featured Products" shelf.
+ *
+ * Always exactly up to six (FEATURED_COUNT) currently approved products,
+ * newest first, with the same public projection and seller join as the list
+ * endpoint. The count is enforced server-side so the homepage can never show
+ * a stale or oversized shelf, and it stays dynamic: as products are approved
+ * or archived the shelf updates on the next request.
+ */
+const FEATURED_COUNT = 6;
+
+router.get("/featured", async (_req, res, next) => {
+  try {
+    const db = getDB();
+
+    const products = await db
+      .collection("product")
+      .find({ status: "approved" })
+      .project(PUBLIC_PRODUCT_PROJECTION)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(FEATURED_COUNT)
+      .toArray();
+
+    const withSellers = await attachSellerInfo(db, products);
+
+    return res.json({
+      success: true,
+      count: withSellers.length,
+      products: withSellers,
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
  * GET /api/products/:id/reviews — verified-customer reviews for a product.
  *
  * Public and read-only: removed (moderated) reviews are excluded and only
@@ -439,6 +481,122 @@ router.get("/:id/reviews", async (req, res, next) => {
         createdAt: review.createdAt,
         updatedAt: review.updatedAt,
       })),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/creators/featured", async (_req, res, next) => {
+  try {
+    const db = getDB();
+    const creators = await db
+      .collection("product")
+      .aggregate<FeaturedCreatorRow>([
+        { $match: { status: "approved" } },
+        { $group: { _id: "$sellerId", productCount: { $sum: 1 } } },
+        { $sort: { productCount: -1, _id: 1 } },
+        { $limit: 6 },
+      ])
+      .toArray();
+
+    const ids = creators
+      .map((creator) =>
+        ObjectId.isValid(creator._id) ? new ObjectId(creator._id) : null
+      )
+      .filter((id): id is ObjectId => id !== null);
+    const users =
+      ids.length === 0
+        ? []
+        : await db
+            .collection<SellerUserDoc>("user")
+            .find(
+              { _id: { $in: ids } as never, role: "seller" },
+              {
+                projection: {
+                  name: 1,
+                  image: 1,
+                  "publicProfile.displayName": 1,
+                  "publicProfile.storeName": 1,
+                  "publicProfile.avatar": 1,
+                  "publicProfile.verified": 1,
+                },
+              }
+            )
+            .toArray();
+    const usersById = new Map(users.map((user) => [String(user._id), user]));
+
+    return res.json({
+      success: true,
+      creators: creators.flatMap((creator) => {
+        const user = usersById.get(creator._id);
+        if (!user) return [];
+        return [{
+          id: creator._id,
+          name:
+            user.publicProfile?.displayName ||
+            user.publicProfile?.storeName ||
+            user.name,
+          image: user.publicProfile?.avatar ?? user.image ?? null,
+          verified: user.publicProfile?.verified === true,
+          publishedProductCount: creator.productCount,
+        }];
+      }),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.get("/creators/:id", async (req, res, next) => {
+  try {
+    const id = req.params.id;
+    if (!OBJECT_ID_PATTERN.test(id) || !ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, message: "Creator not found" });
+    }
+
+    const db = getDB();
+    const [user, products] = await Promise.all([
+      db.collection<SellerUserDoc>("user").findOne(
+        { _id: new ObjectId(id), role: "seller" } as never,
+        {
+          projection: {
+            name: 1,
+            image: 1,
+            bio: 1,
+            "publicProfile.displayName": 1,
+            "publicProfile.storeName": 1,
+            "publicProfile.avatar": 1,
+            "publicProfile.verified": 1,
+          },
+        }
+      ),
+      db
+        .collection("product")
+        .find({ sellerId: id, status: "approved" })
+        .project(PUBLIC_PRODUCT_PROJECTION)
+        .sort({ createdAt: -1, _id: -1 })
+        .toArray(),
+    ]);
+
+    if (!user || products.length === 0) {
+      return res.status(404).json({ success: false, message: "Creator not found" });
+    }
+
+    return res.json({
+      success: true,
+      creator: {
+        id,
+        name:
+          user.publicProfile?.displayName ||
+          user.publicProfile?.storeName ||
+          user.name,
+        image: user.publicProfile?.avatar ?? user.image ?? null,
+        bio: user.bio ?? null,
+        verified: user.publicProfile?.verified === true,
+        publishedProductCount: products.length,
+      },
+      products: await attachSellerInfo(db, products),
     });
   } catch (error) {
     next(error);

@@ -13,6 +13,9 @@ import {
 import { authenticate } from "../../middleware/authenticate.js";
 import { authorize } from "../../middleware/authorize.js";
 import {
+  markOrderCancelled,
+  markOrderFailed,
+  markOrderPaid,
   PaymentSessionSaveError,
   saveOrderStripeCheckoutSession,
   type OrderDoc,
@@ -292,6 +295,134 @@ router.post(
   }
 );
 
+// POST /api/payments/stripe/cancel
+// Called by the buyer landing on /orders/cancelled. Marks a still-pending
+// order as cancelled so abandoned checkouts do not stay pending forever.
+//
+// Verification rules (mirrors /confirm, in reverse):
+//   - a PAID order is never downgraded — it is settled instead, using the
+//     same server-side session verification as /confirm;
+//   - an order whose stored Stripe session still exists is only cancelled
+//     after Stripe reports it as NOT paid;
+//   - an order with no session yet (buyer never reached Stripe) is cancelled
+//     directly — there is no payment that could exist.
+router.post(
+  "/cancel",
+  authenticate,
+  authorize("buyer"),
+  async (req, res, next) => {
+    try {
+      const user = res.locals.authUser;
+      const orderId = readOrderId(req.body?.orderId);
+
+      if (!orderId) {
+        return res.status(400).json({
+          success: false,
+          message: "A valid orderId is required",
+        });
+      }
+
+      const order = await getDB()
+        .collection<OrderDoc>("order")
+        .findOne({
+          _id: new ObjectId(orderId),
+          buyerId: user.id,
+        });
+
+      if (!order || !order._id) {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found",
+        });
+      }
+
+      // Idempotent: terminal orders keep their state.
+      if (order.paymentStatus !== "pending") {
+        return res.json({
+          success: true,
+          orderId: String(order._id),
+          paymentStatus: order.paymentStatus,
+          alreadySettled: true,
+        });
+      }
+
+      const storedSessionId =
+        typeof order.payment.sessionId === "string"
+          ? order.payment.sessionId
+          : null;
+
+      if (storedSessionId && isStripeConfigured()) {
+        // Ask Stripe what actually happened before changing any state.
+        const session = await retrieveCheckoutSession(storedSessionId);
+        const verification = verifyCheckoutSessionForOrder(session, order);
+
+        if (verification.ok) {
+          // The buyer did pay (webhook/confirm may just not have run yet).
+          const outcome = await settleOrderWithStripeSession(order, session);
+          const paymentStatus =
+            outcome.kind === "paid" || outcome.kind === "already_paid"
+              ? "paid"
+              : outcome.kind === "not_pending"
+                ? outcome.paymentStatus
+                : "pending";
+
+          return res.json({
+            success: true,
+            orderId: outcome.orderId,
+            paymentStatus,
+            settledFromSession:
+              outcome.kind === "paid" || outcome.kind === "already_paid",
+          });
+        }
+
+        if (session.payment_status === "paid") {
+          // Paid but not verifiable against this order — never guess.
+          console.error(
+            `[stripe] cancel rejected for order ${String(order._id)}: ${verification.reason}`
+          );
+          return res.status(409).json({
+            success: false,
+            code: "PAYMENT_VERIFICATION_FAILED",
+            message:
+              "Stripe reports a payment for this order that could not be verified. Check your order status before retrying.",
+            orderId: String(order._id),
+          });
+        }
+      }
+
+      const outcome = await markOrderCancelled(
+        order.tranId,
+        "Buyer cancelled the Stripe checkout"
+      );
+
+      if (outcome.outcome === "not_found") {
+        return res.status(404).json({
+          success: false,
+          message: "Order not found",
+        });
+      }
+
+      return res.json({
+        success: true,
+        orderId: String(order._id),
+        paymentStatus: outcome.order.paymentStatus,
+        cancelled: outcome.outcome === "marked_cancelled",
+      });
+    } catch (error) {
+      if (error instanceof StripeCheckoutError) {
+        return res.status(502).json({
+          success: false,
+          code: error.code,
+          message:
+            "Could not verify the payment status with Stripe. Your order was not changed.",
+        });
+      }
+
+      next(error);
+    }
+  }
+);
+
 // POST /api/payments/stripe/webhook
 // Stripe calls this endpoint; no browser session exists here. The raw request
 // body is mounted in app.ts BEFORE express.json() so the signature can be
@@ -328,6 +459,38 @@ router.post("/webhook", async (req, res) => {
     return res.status(400).json({
       success: false,
       message: "Invalid Stripe webhook signature",
+    });
+  }
+
+  if (event.type === "checkout.session.expired") {
+    // The buyer abandoned checkout and Stripe expired the session: the order
+    // can never be paid through it, so record the failed attempt instead of
+    // leaving the order pending forever. Signature-verified, and the atomic
+    // pending→failed filter makes replays harmless.
+    const expiredSession = event.data.object as Stripe.Checkout.Session;
+    const expiredOrderId =
+      typeof expiredSession.metadata?.orderId === "string"
+        ? expiredSession.metadata.orderId.trim()
+        : "";
+
+    if (OBJECT_ID_PATTERN.test(expiredOrderId) && ObjectId.isValid(expiredOrderId)) {
+      const order = await getDB()
+        .collection<OrderDoc>("order")
+        .findOne(
+          { _id: new ObjectId(expiredOrderId) },
+          { projection: { tranId: 1, orderStatus: 1, paymentStatus: 1 } }
+        );
+
+      if (order && order.orderStatus === "pending" && order.paymentStatus === "pending") {
+        await markOrderFailed(order.tranId, "Stripe checkout session expired before payment");
+      }
+    }
+
+    return res.json({
+      success: true,
+      received: true,
+      processed: true,
+      reason: "checkout_session_expired",
     });
   }
 

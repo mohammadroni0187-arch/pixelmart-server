@@ -12,7 +12,7 @@ Backend REST API for **PixelMart**, a digital product marketplace built with **E
 - **Buyer Cart, Orders & Downloads**: Persistent MongoDB cart, immutable order snapshots with integer-cents totals, Stripe Checkout Session creation, raw-body webhook signature verification, server-side session confirmation, and short-lived signed Cloudinary download URLs for paid orders only.
 - **Verified-Purchase Reviews**: Buyers can create, edit, and delete reviews only on products they have paid for; sellers can view product reviews; admins can soft-remove and restore reviews with audit reasons.
 - **Admin Management & Analytics**: Pending product & seller application queues, user role & block management, read-only order and payment ledgers, review moderation, and MongoDB aggregation-based platform statistics.
-- **AI Recommendations**: Optional server-side OpenAI / Gemini endpoint (`POST /api/ai/recommend`) constrained strictly to real approved products in MongoDB.
+- **AI Recommendations**: Optional server-side Google Gemini endpoint (`POST /api/ai/recommend`) constrained strictly to real approved products in MongoDB.
 
 ---
 
@@ -104,7 +104,6 @@ Fill in the environment variables in `.env` (never commit `.env`).
 | `STRIPE_WEBHOOK_SECRET` | Yes (for webhooks) | Stripe webhook signing secret (`whsec_...`) |
 | `GOOGLE_CLIENT_ID` | No | Google OAuth client ID (enables Google sign-in when paired with secret) |
 | `GOOGLE_CLIENT_SECRET` | No | Google OAuth client secret |
-| `OPENAI_API_KEY` | No | Enables AI recommendations via OpenAI |
 | `GEMINI_API_KEY` | No | Enables AI recommendations via Google Gemini |
 | `SSLCOMMERZ_STORE_ID` | No | Optional SSLCommerz sandbox store ID |
 | `SSLCOMMERZ_STORE_PASSWD` | No | Optional SSLCommerz sandbox store password |
@@ -133,7 +132,8 @@ npm run admin:promote # Promote ADMIN_EMAIL user to admin
 | `/api/auth/*` | Public / Session | Better Auth endpoints (email/password, Google OAuth, `update-user`) |
 | `/api/auth-config` | Public | Enabled auth providers (`email`, `google`) |
 | `/api/me` | Authenticated | Current user profile & role |
-| `/api/products` | Public | Approved product listing & details (`GET /:id`) |
+| `/api/me/profile` | Authenticated | Private phone/bio read and allowlisted updates |
+| `/api/products` | Public | Approved listing/details, featured creators and public creator profiles |
 | `/api/reviews` | Public / Buyer | Product reviews, featured reviews, verified-purchase CRUD |
 | `/api/ai/recommend` | Public | AI-assisted product recommendations |
 | `/api/uploads` | Public (rate-limited) / Seller | Cloudinary public avatar & product thumbnail uploads |
@@ -141,8 +141,8 @@ npm run admin:promote # Promote ADMIN_EMAIL user to admin
 | `/api/orders` | Buyer | Create order from cart, list/view orders, signed download URL |
 | `/api/payments/stripe` | Buyer / Stripe | `POST /checkout`, `POST /confirm`, `POST /webhook` (raw body) |
 | `/api/seller-applications` | Buyer | Apply to become a seller |
-| `/api/seller/*` | Seller | Product uploads, product CRUD, dashboard stats, sales, reviews |
-| `/api/admin/*` | Admin | Pending products, seller applications, users, orders, payments, reviews, stats |
+| `/api/seller/*` | Seller | Product uploads/CRUD, dashboard monthly sales, best sellers, earnings ledger, reviews |
+| `/api/admin/*` | Admin | Product management across pending/approved/rejected/archived, seller applications, users, orders, payments, reviews, stats |
 
 ---
 

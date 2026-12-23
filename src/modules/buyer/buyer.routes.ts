@@ -248,6 +248,70 @@ router.get("/purchases", async (req, res, next) => {
 });
 
 // ---------------------------------------------------------------------------
+// GET /api/buyer/downloads — download history for the buyer's own account
+//   ?page=&limit=
+//
+// One row per successful secure-download issuance (recorded by
+// GET /api/orders/:id/items/:productId/download), scoped to the session's
+// user so a buyer can only ever read their own history.
+// ---------------------------------------------------------------------------
+router.get("/downloads", async (req, res, next) => {
+  try {
+    const user = res.locals.authUser;
+    const page = clampPage(req.query.page);
+    const limit = clampLimit(req.query.limit);
+    const skip = (page - 1) * limit;
+
+    const db = getDB();
+    const filter = { userId: user.id };
+
+    const [rows, total] = await Promise.all([
+      db
+        .collection<{
+          userId: string;
+          orderId: ObjectId;
+          productId: ObjectId;
+          title: string;
+          category: string;
+          fileName?: string | null;
+          downloadedAt: Date;
+        }>("downloadEvent")
+        .find(filter, {
+          projection: {
+            orderId: 1,
+            productId: 1,
+            title: 1,
+            category: 1,
+            fileName: 1,
+            downloadedAt: 1,
+          },
+        })
+        .sort({ downloadedAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      db.collection("downloadEvent").countDocuments(filter),
+    ]);
+
+    return res.json({
+      success: true,
+      pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      downloads: rows.map((row) => ({
+        _id: String(row._id ?? `${row.orderId}:${row.productId}`),
+        orderId: String(row.orderId),
+        productId: String(row.productId),
+        title: row.title,
+        category: row.category,
+        fileName: row.fileName ?? null,
+        downloadedAt: row.downloadedAt,
+      })),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // GET /api/buyer/reviews — the buyer's own reviews with product context
 //   ?page=&limit=
 // ---------------------------------------------------------------------------

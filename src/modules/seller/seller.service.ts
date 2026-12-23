@@ -155,6 +155,10 @@ export interface SellerOverview {
   sellerEarnings: number;
   commissionRate: number;
   sellerShareRate: number;
+  /** Review-weighted average rating across the seller's approved products. */
+  averageRating: number;
+  /** Total number of reviews on the seller's approved products. */
+  reviewCount: number;
   currency: string;
 }
 
@@ -220,6 +224,148 @@ function resolveRowSoldAt(row: {
   if (row.updatedAt instanceof Date) return row.updatedAt;
   if (row.createdAt instanceof Date) return row.createdAt;
   return new Date(0);
+}
+
+export interface SellerMonthlySales {
+  month: string;
+  units: number;
+  grossRevenue: number;
+  commission: number;
+  sellerEarnings: number;
+}
+
+export interface BestSellingSellerProduct {
+  productId: string;
+  title: string;
+  category: string;
+  units: number;
+  sellerEarnings: number;
+}
+
+function paidSellerLineItemsPipeline(sellerId: string) {
+  return [
+    {
+      $match: {
+        orderStatus: "paid",
+        paymentStatus: "paid",
+        "items.sellerId": sellerId,
+      },
+    },
+    {
+      $project: {
+        soldAt: {
+          $ifNull: ["$payment.validatedAt", { $ifNull: ["$updatedAt", "$createdAt"] }],
+        },
+        items: {
+          $filter: {
+            input: { $ifNull: ["$items", []] },
+            as: "item",
+            cond: { $eq: ["$$item.sellerId", sellerId] },
+          },
+        },
+      },
+    },
+    { $unwind: "$items" },
+    {
+      $addFields: {
+        priceCentsResolved: {
+          $ifNull: [
+            "$items.priceCents",
+            { $round: [{ $multiply: [{ $ifNull: ["$items.price", 0] }, 100] }] },
+          ],
+        },
+      },
+    },
+    {
+      $addFields: {
+        commissionCents: { $round: [{ $multiply: ["$priceCentsResolved", 0.1] }] },
+      },
+    },
+  ] as Record<string, unknown>[];
+}
+
+/** Monthly seller totals directly aggregated from the seller's paid order lines. */
+export async function getSellerMonthlySales(
+  sellerId: string,
+  now = new Date()
+): Promise<SellerMonthlySales[]> {
+  const firstMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+  const rows = await getDB()
+    .collection<SellerOrderDoc>("order")
+    .aggregate<{
+      _id: string;
+      units: number;
+      grossCents: number;
+      commissionCents: number;
+    }>([
+      ...paidSellerLineItemsPipeline(sellerId),
+      { $match: { soldAt: { $gte: firstMonth } } },
+      {
+        $group: {
+          _id: { $dateToString: { format: "%Y-%m", date: "$soldAt" } },
+          units: { $sum: 1 },
+          grossCents: { $sum: "$priceCentsResolved" },
+          commissionCents: { $sum: "$commissionCents" },
+        },
+      },
+    ])
+    .toArray();
+  const byMonth = new Map(rows.map((row) => [row._id, row]));
+
+  return Array.from({ length: 12 }, (_, index) => {
+    const monthDate = new Date(Date.UTC(firstMonth.getUTCFullYear(), firstMonth.getUTCMonth() + index, 1));
+    const month = monthDate.toISOString().slice(0, 7);
+    const row = byMonth.get(month);
+    const grossCents = row?.grossCents ?? 0;
+    const commissionCents = row?.commissionCents ?? 0;
+    return {
+      month,
+      units: row?.units ?? 0,
+      grossRevenue: centsToAmount(grossCents),
+      commission: centsToAmount(commissionCents),
+      sellerEarnings: centsToAmount(grossCents - commissionCents),
+    };
+  });
+}
+
+/** Top products by paid units, grouped by MongoDB from this seller's order lines. */
+export async function getSellerBestSellingProducts(
+  sellerId: string,
+  limit = 5
+): Promise<BestSellingSellerProduct[]> {
+  const rows = await getDB()
+    .collection<SellerOrderDoc>("order")
+    .aggregate<{
+      _id: ObjectId | string;
+      title: string;
+      category: string;
+      units: number;
+      sellerEarningsCents: number;
+    }>([
+      ...paidSellerLineItemsPipeline(sellerId),
+      {
+        $group: {
+          _id: "$items.productId",
+          title: { $first: "$items.title" },
+          category: { $first: "$items.category" },
+          units: { $sum: 1 },
+          sellerEarningsCents: {
+            $sum: { $subtract: ["$priceCentsResolved", "$commissionCents"] },
+          },
+        },
+      },
+      { $sort: { units: -1, title: 1 } },
+      { $limit: limit },
+    ])
+    .toArray();
+
+  return rows.map((row) => ({
+    productId: String(row._id),
+    title: row.title,
+    category: row.category,
+    units: row.units,
+    sellerEarnings: centsToAmount(row.sellerEarningsCents),
+  }));
 }
 
 /**
@@ -423,7 +569,7 @@ export async function getSellerOverview(
 ): Promise<SellerOverview> {
   const db = getDB();
 
-  const [statusRows, salesResult] = await Promise.all([
+  const [statusRows, salesResult, ratingRows] = await Promise.all([
     db
       .collection<SellerProductDoc>("product")
       .aggregate<{ _id: string; count: number }>([
@@ -432,6 +578,29 @@ export async function getSellerOverview(
       ])
       .toArray(),
     preloadedSales ?? getSellerSales(sellerId),
+    // Review-weighted average rating over the seller's APPROVED products:
+    // each product's averageRating is weighted by its reviewCount so a
+    // product with one 5-star review cannot outweigh one with fifty ratings.
+    db
+      .collection<SellerProductDoc>("product")
+      .aggregate<{ _id: null; totalReviews: number; ratingSum: number }>([
+        { $match: { sellerId, status: "approved" } },
+        {
+          $group: {
+            _id: null,
+            totalReviews: { $sum: { $ifNull: ["$reviewCount", 0] } },
+            ratingSum: {
+              $sum: {
+                $multiply: [
+                  { $ifNull: ["$averageRating", 0] },
+                  { $ifNull: ["$reviewCount", 0] },
+                ],
+              },
+            },
+          },
+        },
+      ])
+      .toArray(),
   ]);
 
   let totalProducts = 0;
@@ -449,6 +618,11 @@ export async function getSellerOverview(
   }
 
   const { summary } = salesResult;
+  const totalReviews = ratingRows[0]?.totalReviews ?? 0;
+  const averageRating =
+    totalReviews > 0
+      ? Math.round(((ratingRows[0]?.ratingSum ?? 0) / totalReviews) * 10) / 10
+      : 0;
 
   return {
     totalProducts,
@@ -465,6 +639,8 @@ export async function getSellerOverview(
     sellerEarnings: summary.sellerEarnings,
     commissionRate: MARKETPLACE_COMMISSION_RATE,
     sellerShareRate: SELLER_EARNINGS_RATE,
+    averageRating,
+    reviewCount: totalReviews,
     currency: summary.currency,
   };
 }

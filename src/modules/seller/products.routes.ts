@@ -4,6 +4,7 @@ import { getDB } from "../../config/db.js";
 import cloudinary from "../../config/cloudinary.js";
 import { authenticate } from "../../middleware/authenticate.js";
 import { authorize } from "../../middleware/authorize.js";
+import { requireOwnedDocument } from "../../middleware/ownership.js";
 import { OBJECT_ID_PATTERN } from "../products/products.routes.js";
 import { validateOptionalImageUrl } from "../../lib/image.js";
 import {
@@ -489,48 +490,38 @@ router.get("/mine", async (req, res, next) => {
 // ---------------------------------------------------------------------------
 // GET /api/seller/products/:id — single product owned by the seller
 // ---------------------------------------------------------------------------
-router.get("/:id", async (req, res, next) => {
-  try {
-    const user = res.locals.authUser;
-    const productId = toObjectId(req.params.id);
+router.get(
+  "/:id",
+  requireOwnedDocument<SellerProductDoc>({
+    collection: "product",
+    ownerField: "sellerId",
+    message: "Product not found",
+  }),
+  async (req, res, next) => {
+    try {
+      const user = res.locals.authUser;
+      const product = res.locals.ownedDocument as SellerProductDoc;
 
-    if (!productId) {
-      return res.status(404).json({
-        success: false,
-        message: "Product not found",
+      const [filesById, productSales] = await Promise.all([
+        loadFilesByIds(
+          product.fileId ? [toObjectId(product.fileId)].filter((id): id is ObjectId => id !== null) : []
+        ),
+        getProductSalesMap(user.id),
+      ]);
+
+      return res.json({
+        success: true,
+        product: serializeSellerProduct(
+          product,
+          filesById.get(String(product.fileId)) ?? null,
+          productSales.get(String(product._id))
+        ),
       });
+    } catch (error) {
+      next(error);
     }
-
-    const product = await getDB()
-      .collection<SellerProductDoc>("product")
-      .findOne({ _id: productId, sellerId: user.id });
-
-    if (!product) {
-      return res.status(404).json({
-        success: false,
-        message: "Product not found",
-      });
-    }
-
-    const [filesById, productSales] = await Promise.all([
-      loadFilesByIds(
-        product.fileId ? [toObjectId(product.fileId)].filter((id): id is ObjectId => id !== null) : []
-      ),
-      getProductSalesMap(user.id),
-    ]);
-
-    return res.json({
-      success: true,
-      product: serializeSellerProduct(
-        product,
-        filesById.get(String(product.fileId)) ?? null,
-        productSales.get(String(product._id))
-      ),
-    });
-  } catch (error) {
-    next(error);
   }
-});
+);
 
 // ---------------------------------------------------------------------------
 // PATCH /api/seller/products/:id — edit own product metadata
@@ -539,25 +530,23 @@ router.get("/:id", async (req, res, next) => {
 // admin re-reviews the updated content before it is publicly listed again.
 // The private product file cannot be swapped on an existing product.
 // ---------------------------------------------------------------------------
-router.patch("/:id", async (req, res, next) => {
-  try {
-    const user = res.locals.authUser;
-    const productId = toObjectId(req.params.id);
-
-    if (!productId) {
-      return res.status(404).json({ success: false, message: "Product not found" });
-    }
-
-    const db = getDB();
-    const productCol = db.collection<SellerProductDoc>("product");
-    const product = await productCol.findOne({
-      _id: productId,
-      sellerId: user.id,
-    });
-
-    if (!product) {
-      return res.status(404).json({ success: false, message: "Product not found" });
-    }
+router.patch(
+  "/:id",
+  requireOwnedDocument<SellerProductDoc>({
+    collection: "product",
+    ownerField: "sellerId",
+    message: "Product not found",
+  }),
+  async (req, res, next) => {
+    try {
+      const user = res.locals.authUser;
+      // requireOwnedDocument already rejected malformed ids, so this is a
+      // valid ObjectId by the time the handler runs.
+      const productId = new ObjectId(String(req.params.id));
+      const db = getDB();
+      const productCol = db.collection<SellerProductDoc>("product");
+      // Ownership is guaranteed by requireOwnedDocument above.
+      const product = res.locals.ownedDocument as SellerProductDoc;
 
     const body = (req.body ?? {}) as Record<string, unknown>;
     const updates: Partial<
@@ -802,25 +791,20 @@ router.patch("/:id", async (req, res, next) => {
 // Products with paid sales (or pending orders) are kept so buyers retain
 // access to their purchase and order history stays consistent.
 // ---------------------------------------------------------------------------
-router.delete("/:id", async (req, res, next) => {
-  try {
-    const user = res.locals.authUser;
-    const productId = toObjectId(req.params.id);
-
-    if (!productId) {
-      return res.status(404).json({ success: false, message: "Product not found" });
-    }
-
-    const db = getDB();
-    const productCol = db.collection<SellerProductDoc>("product");
-    const product = await productCol.findOne({
-      _id: productId,
-      sellerId: user.id,
-    });
-
-    if (!product) {
-      return res.status(404).json({ success: false, message: "Product not found" });
-    }
+router.delete(
+  "/:id",
+  requireOwnedDocument<SellerProductDoc>({
+    collection: "product",
+    ownerField: "sellerId",
+    message: "Product not found",
+  }),
+  async (req, res, next) => {
+    try {
+      const user = res.locals.authUser;
+      const db = getDB();
+      const productCol = db.collection<SellerProductDoc>("product");
+      // Ownership is guaranteed by requireOwnedDocument above.
+      const product = res.locals.ownedDocument as SellerProductDoc;
 
     const blockingOrder = await db.collection("order").findOne(
       {

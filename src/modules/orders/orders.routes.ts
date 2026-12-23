@@ -4,6 +4,7 @@ import { ObjectId } from "mongodb";
 import { getDB } from "../../config/db.js";
 import { authenticate } from "../../middleware/authenticate.js";
 import { authorize } from "../../middleware/authorize.js";
+import { requireOwnedDocument } from "../../middleware/ownership.js";
 import { OBJECT_ID_PATTERN } from "../products/products.routes.js";
 import {
   createOrderFromCart,
@@ -143,40 +144,26 @@ router.get("/", async (req, res, next) => {
 });
 
 // GET /api/orders/:id — view a single order owned by the authenticated buyer
-router.get("/:id", async (req, res, next) => {
-  try {
-    const user = res.locals.authUser;
-    const { id } = req.params;
+router.get(
+  "/:id",
+  requireOwnedDocument<OrderDoc>({
+    collection: "order",
+    ownerField: "buyerId",
+    message: "Order not found",
+  }),
+  async (req, res, next) => {
+    try {
+      const order = res.locals.ownedDocument as OrderDoc;
 
-    if (!OBJECT_ID_PATTERN.test(id) || !ObjectId.isValid(id)) {
-      return res.status(404).json({
-        success: false,
-        message: "Order not found",
+      return res.json({
+        success: true,
+        order: serializeOrder(order),
       });
+    } catch (error) {
+      return next(error);
     }
-
-    const order = await getDB()
-      .collection<OrderDoc>("order")
-      .findOne({
-        _id: new ObjectId(id),
-        buyerId: user.id,
-      });
-
-    if (!order) {
-      return res.status(404).json({
-        success: false,
-        message: "Order not found",
-      });
-    }
-
-    return res.json({
-      success: true,
-      order: serializeOrder(order),
-    });
-  } catch (error) {
-    return next(error);
   }
-});
+);
  
 // GET /api/orders/:id/items/:productId/download
 // Only the buyer who paid for the product can download it.
@@ -301,6 +288,29 @@ router.get("/:id/items/:productId/download", async (req, res, next) => {
           : {}),
       }
     );
+
+    // Record the download in the buyer's history so the dashboard can show
+    // what was downloaded and when. Best-effort: a history write failure must
+    // never break the actual download, so it is logged and swallowed.
+    void db
+      .collection("downloadEvent")
+      .insertOne({
+        userId: user.id,
+        orderId: order._id,
+        productId: item.productId,
+        title: item.title,
+        category: item.category,
+        fileName: attachment ?? uploadedFile.originalName ?? null,
+        downloadedAt: new Date(),
+      })
+      .catch((historyError) => {
+        console.error(
+          "[orders] failed to record download history:",
+          historyError instanceof Error
+            ? historyError.message
+            : "unknown error"
+        );
+      });
 
     return res.json({
       success: true,

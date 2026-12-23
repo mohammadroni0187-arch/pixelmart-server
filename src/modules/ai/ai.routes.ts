@@ -14,10 +14,9 @@ import { getDB } from "../../config/db.js";
  *   - a provider outage degrades to a clear, actionable error instead of a
  *     broken page.
  *
- * Supported providers (whichever key is configured):
- *   OPENAI_API_KEY  -> OpenAI chat completions
- *   GEMINI_API_KEY  -> Google Gemini generateContent
- * If neither is set the endpoint answers 503 with code
+ * Provider: Google Gemini only (GEMINI_API_KEY, read from backend environment
+ * variables — never exposed to the browser). If the key is missing the
+ * endpoint answers 503 with code
  * `AI_NOT_CONFIGURED`, which the client renders as a friendly message.
  */
 const router = Router();
@@ -53,10 +52,8 @@ function clampLimit(raw: unknown): number {
   return Math.min(MAX_RECOMMENDATIONS, Math.floor(value));
 }
 
-function providerName(): "openai" | "gemini" | null {
-  if (process.env.OPENAI_API_KEY) return "openai";
-  if (process.env.GEMINI_API_KEY) return "gemini";
-  return null;
+function providerName(): "gemini" | null {
+  return process.env.GEMINI_API_KEY ? "gemini" : null;
 }
 
 /**
@@ -109,50 +106,11 @@ function buildSystemPrompt(): string {
   ].join("\n");
 }
 
-async function callOpenAI(
-  query: string,
-  catalogue: CatalogueEntry[]
-): Promise<string[]> {
-  const response = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-    },
-    body: JSON.stringify({
-      model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-      temperature: 0.2,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: buildSystemPrompt() },
-        {
-          role: "user",
-          content: `Query: ${query}\n\nCatalogue:\n${JSON.stringify(catalogue)}`,
-        },
-      ],
-    }),
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
-
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(
-      `OpenAI request failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`
-    );
-  }
-
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-
-  return extractIds(data.choices?.[0]?.message?.content ?? "");
-}
-
 async function callGemini(
   query: string,
   catalogue: CatalogueEntry[]
 ): Promise<string[]> {
-  const model = process.env.GEMINI_MODEL || "gemini-1.5-flash";
+  const model = "gemini-3.5-flash-lite";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
   const response = await fetch(url, {
@@ -254,7 +212,7 @@ router.post("/recommend", async (req, res, next) => {
         success: false,
         code: "AI_NOT_CONFIGURED",
         message:
-          "AI recommendations are not configured on the server yet. Add OPENAI_API_KEY or GEMINI_API_KEY to enable them.",
+          "AI recommendations are not configured on the server yet. Add GEMINI_API_KEY to the server environment to enable them.",
       });
     }
 
@@ -284,10 +242,7 @@ router.post("/recommend", async (req, res, next) => {
 
     let ids: string[];
     try {
-      ids =
-        provider === "openai"
-          ? await callOpenAI(query, catalogue)
-          : await callGemini(query, catalogue);
+      ids = await callGemini(query, catalogue);
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Unknown AI provider error";
