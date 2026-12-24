@@ -76,6 +76,7 @@ router.get("/sales", async (req, res, next) => {
         total,
         page,
         limit,
+        pageSize: limit,
         totalPages,
       },
       sales: sales.slice(start, start + limit).map(serializeSale),

@@ -124,7 +124,7 @@ router.get("/", async (req, res, next) => {
 
     return res.json({
       success: true,
-      pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      pagination: { total, page, limit, pageSize: limit, totalPages: Math.ceil(total / limit) },
       ratingDistribution: distribution.map((row) => ({
         rating: row._id,
         count: row.count,

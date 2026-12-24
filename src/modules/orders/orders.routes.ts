@@ -134,6 +134,7 @@ router.get("/", async (req, res, next) => {
         total,
         page,
         limit,
+        pageSize: limit,
         totalPages: Math.ceil(total / limit),
       },
       orders: orders.map(serializeOrder),

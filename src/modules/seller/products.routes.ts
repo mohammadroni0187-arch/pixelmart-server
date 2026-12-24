@@ -472,6 +472,7 @@ router.get("/mine", async (req, res, next) => {
         total,
         page,
         limit,
+        pageSize: limit,
         totalPages: Math.ceil(total / limit),
       },
       products: products.map((product) =>

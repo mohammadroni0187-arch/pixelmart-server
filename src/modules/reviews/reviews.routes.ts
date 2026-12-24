@@ -198,7 +198,7 @@ router.get("/mine", authenticate, authorize("buyer"), async (req, res, next) => 
 
     return res.json({
       success: true,
-      pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      pagination: { total, page, limit, pageSize: limit, totalPages: Math.ceil(total / limit) },
       reviews: reviews.map((review) => ({
         ...serializeReview(review),
         product: productById.get(String(review.productId)) ?? null,

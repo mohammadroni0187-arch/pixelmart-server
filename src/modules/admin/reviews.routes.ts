@@ -101,7 +101,7 @@ router.get("/", async (req, res, next) => {
 
     return res.json({
       success: true,
-      pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      pagination: { total, page, limit, pageSize: limit, totalPages: Math.ceil(total / limit) },
       reviews: reviews.map((review) => ({
         _id: String(review._id),
         productId: String(review.productId),

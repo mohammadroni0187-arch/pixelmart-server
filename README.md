@@ -4,6 +4,18 @@ Backend REST API for **PixelMart**, a digital product marketplace built with **E
 
 ---
 
+## Live Site
+
+| | URL |
+|---|---|
+| **Backend API (live URL)** | _deployment pending — paste the production API URL here before submission_ |
+| **Frontend (live URL)** | _deployment pending — paste the production frontend URL here before submission_ |
+
+> Replace both placeholders as soon as the deployment exists. During local
+> development the API runs on `http://localhost:5000`.
+
+---
+
 ## Features
 
 - **Authentication & Role-Based Access**: Better Auth (`email/password` + optional `Google OAuth`) with `buyer`, `seller`, and `admin` roles, blocked-user session hooks, and immediate session revocation when an admin blocks an account.
@@ -26,6 +38,14 @@ Backend REST API for **PixelMart**, a digital product marketplace built with **E
 - **File & Image Storage**: Cloudinary (`cloudinary`) + Multer (`multer`)
 - **Payments**: Stripe (`stripe`) + optional SSLCommerz scaffold
 - **Security**: Helmet (`helmet`), CORS (`cors`), magic-byte image validation, IP rate limiting on unauthenticated avatar uploads
+
+---
+
+## npm Packages
+
+**Runtime dependencies**: `express`, `mongodb`, `better-auth`, `@better-auth/mongo-adapter`, `stripe`, `cloudinary`, `multer`, `cors`, `helmet`, `dotenv`.
+
+**Dev dependencies**: `typescript`, `tsx`, `@types/express`, `@types/cors`, `@types/multer`, `@types/node`.
 
 ---
 

@@ -1,6 +1,6 @@
 
 import { betterAuth } from "better-auth";
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { ObjectId } from "mongodb";
 import { mongoClient, getDB } from "./db.js";
@@ -21,11 +21,50 @@ export const auth = betterAuth({
     enabled: true,
     requireEmailVerification: false,
     // Explicit password policy (Better Auth would otherwise fall back to the
-    // same defaults silently). The signup form mirrors MIN_PASSWORD_LENGTH = 8
-    // with its own inline hint, but the server is authoritative: requests that
-    // bypass the UI are rejected here by Better Auth itself.
-    minPasswordLength: 8,
+    // same defaults silently). The signup form mirrors these rules with its
+    // own inline validation, but the server is authoritative: requests that
+    // bypass the UI are rejected here. Length is only the baseline — the
+    // `hooks.before` block below enforces the uppercase/lowercase rule and
+    // returns the assignment's exact error messages, in order.
+    minPasswordLength: 6,
     maxPasswordLength: 128,
+  },
+
+  /**
+   * Password strength validation for `POST /api/auth/sign-up/email`.
+   *
+   * Runs before the sign-up endpoint's own validation, so the response always
+   * carries the first failing rule in the required order:
+   *   1. required  2. minimum length  3. uppercase  4. lowercase
+   * The messages are byte-for-byte the ones the signup form shows, so API
+   * callers that bypass the UI get identical feedback. Sign-in is untouched:
+   * existing accounts keep working regardless of their stored password.
+   */
+  hooks: {
+    before: createAuthMiddleware(async (ctx) => {
+      if (ctx.path !== "/sign-up/email") return;
+
+      const raw = (ctx.body as { password?: unknown } | undefined)?.password;
+      const password = typeof raw === "string" ? raw : "";
+
+      let message: string | null = null;
+      if (!password) {
+        message = "Password is required.";
+      } else if (password.length < 6) {
+        message = "Password must be at least 6 characters long.";
+      } else if (!/[A-Z]/.test(password)) {
+        message = "Password must contain at least one uppercase letter.";
+      } else if (!/[a-z]/.test(password)) {
+        message = "Password must contain at least one lowercase letter.";
+      }
+
+      if (message) {
+        throw new APIError("BAD_REQUEST", {
+          message,
+          code: "INVALID_PASSWORD",
+        });
+      }
+    }),
   },
 
   account: {

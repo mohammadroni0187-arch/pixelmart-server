@@ -368,6 +368,7 @@ router.get("/", async (req, res, next) => {
         total,
         page,
         limit,
+        pageSize: limit,
         totalPages: Math.ceil(total / limit),
       },
       products: withSellers,
@@ -470,7 +471,7 @@ router.get("/:id/reviews", async (req, res, next) => {
       success: true,
       averageRating: product.averageRating ?? 0,
       reviewCount: product.reviewCount ?? 0,
-      pagination: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      pagination: { total, page, limit, pageSize: limit, totalPages: Math.ceil(total / limit) },
       reviews: reviews.map((review) => ({
         _id: String(review._id),
         productId: String(review.productId),
