@@ -113,7 +113,7 @@ Fill in the environment variables in `.env` (never commit `.env`).
 | `MONGODB_URI` | Yes | MongoDB connection string |
 | `DATABASE_NAME` | Yes | MongoDB database name (e.g. `pixelmart`) |
 | `BETTER_AUTH_SECRET` | Yes | Secret used to sign Better Auth sessions |
-| `BETTER_AUTH_URL` | Yes | Public base URL of this server (e.g. `http://localhost:5000`) |
+| `BETTER_AUTH_URL` | Yes | Browser-facing Better Auth base URL; use the frontend origin when `/api/*` is reverse-proxied (e.g. `http://localhost:5000` for local direct access) |
 | `CLIENT_URL` | Yes | Primary frontend origin for CORS & redirects (`http://localhost:3000`) |
 | `CLIENT_ORIGINS` | No | Comma-separated list of allowed frontend origins |
 | `API_PUBLIC_URL` | No | Public API base URL for payment callbacks |
@@ -177,7 +177,7 @@ npm run admin:promote # Promote ADMIN_EMAIL user to admin
 ## Deployment
 
 1. Provision MongoDB, Cloudinary, and Stripe (with a live/test webhook pointing to `{API_PUBLIC_URL}/api/payments/stripe/webhook` for `checkout.session.completed`).
-2. Configure all required environment variables on your Node host, including `CLIENT_URL` / `CLIENT_ORIGINS` and `BETTER_AUTH_URL`.
+2. Configure all required environment variables on your Node host. For production behind the frontend's `/api/*` rewrite, set `CLIENT_URL` and `BETTER_AUTH_URL` to the frontend origin. Keep `API_PUBLIC_URL` set to the backend origin for payment callbacks.
 3. If using Google OAuth, register `{BETTER_AUTH_URL}/api/auth/callback/google` in Google Cloud Console.
 4. Build and start:
    ```bash
