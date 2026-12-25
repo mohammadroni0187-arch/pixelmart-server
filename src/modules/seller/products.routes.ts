@@ -229,6 +229,7 @@ router.post("/", async (req, res, next) => {
       tags,
       uploadId,
       image,
+      imageImgbb,
       shortDescription,
       discountPrice,
       fileType,
@@ -307,6 +308,13 @@ router.post("/", async (req, res, next) => {
     if (!imageResult.ok) {
       return res.status(400).json({ success: false, message: imageResult.message });
     }
+  const imageImgbbResult = validateOptionalImageUrl(imageImgbb);
+
+if (!imageImgbbResult.ok) {
+  return res
+    .status(400)
+    .json({ success: false, message: imageImgbbResult.message });
+}
 
     const uploadObjectId = toObjectId(uploadId);
     if (!uploadObjectId) {

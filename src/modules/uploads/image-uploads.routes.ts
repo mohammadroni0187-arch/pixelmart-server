@@ -1,3 +1,4 @@
+
 import { Router } from "express";
 import { randomUUID } from "node:crypto";
 import type { Request, Response, NextFunction } from "express";
@@ -22,10 +23,12 @@ const PUBLIC_IMAGE_FOLDERS = {
 
 type PublicImagePurpose = keyof typeof PUBLIC_IMAGE_FOLDERS;
 
-// Lightweight per-IP rate limiter for the unauthenticated avatar upload route
-// (used during registration before a session exists).
+type ImageFormat = "jpg" | "png" | "webp" | "gif";
+
+// Avatar upload rate limiter
 const AVATAR_RATE_WINDOW_MS = 15 * 60 * 1000;
 const AVATAR_RATE_MAX_UPLOADS = 15;
+
 const avatarUploadBuckets = new Map<
   string,
   { count: number; resetAt: number }
@@ -39,19 +42,22 @@ function rateLimitAvatarUpload(
   const now = Date.now();
   const key = req.ip || req.socket.remoteAddress || "unknown";
 
-  // Periodically prune expired entries so the map cannot grow unboundedly.
   if (avatarUploadBuckets.size > 500) {
     for (const [entryKey, bucket] of avatarUploadBuckets) {
-      if (bucket.resetAt <= now) avatarUploadBuckets.delete(entryKey);
+      if (bucket.resetAt <= now) {
+        avatarUploadBuckets.delete(entryKey);
+      }
     }
   }
 
   const existing = avatarUploadBuckets.get(key);
+
   if (!existing || existing.resetAt <= now) {
     avatarUploadBuckets.set(key, {
       count: 1,
       resetAt: now + AVATAR_RATE_WINDOW_MS,
     });
+
     return next();
   }
 
@@ -60,10 +66,13 @@ function rateLimitAvatarUpload(
       1,
       Math.ceil((existing.resetAt - now) / 1000)
     );
+
     res.setHeader("Retry-After", String(retryAfterSeconds));
+
     return res.status(429).json({
       success: false,
-      message: "Too many photo uploads. Please wait a few minutes and try again.",
+      message:
+        "Too many photo uploads. Please wait a few minutes and try again.",
     });
   }
 
@@ -71,10 +80,13 @@ function rateLimitAvatarUpload(
   return next();
 }
 
+/**
+ * Upload image to Cloudinary.
+ */
 function uploadPublicImageToCloudinary(params: {
   buffer: Buffer;
   folder: string;
-  format: "jpg" | "png" | "webp" | "gif";
+  format: ImageFormat;
 }): Promise<string> {
   return new Promise((resolve, reject) => {
     const stream = cloudinary.uploader.upload_stream(
@@ -91,10 +103,15 @@ function uploadPublicImageToCloudinary(params: {
       },
       (error, result) => {
         if (error) return reject(error);
+
         const url = result?.secure_url;
+
         if (!url || !isValidImageUrl(url)) {
-          return reject(new Error("Cloudinary did not return a valid image URL"));
+          return reject(
+            new Error("Cloudinary did not return a valid image URL")
+          );
         }
+
         resolve(url);
       }
     );
@@ -104,12 +121,75 @@ function uploadPublicImageToCloudinary(params: {
 }
 
 /**
- * Validates and uploads a single multipart image (`image`) to Cloudinary as a
- * public image asset and returns only its `secure_url`. Never touches the
- * private `pixelmart/products` raw authenticated asset pipeline.
+ * Upload image to ImgBB.
+ *
+ * IMGBB_API_KEY must remain on the backend.
+ */
+async function uploadPublicImageToImgBB(params: {
+  buffer: Buffer;
+  format: ImageFormat;
+  mimeType: AllowedImageMimeType;
+}): Promise<string> {
+  const apiKey = process.env.IMGBB_API_KEY;
+
+  if (!apiKey) {
+    throw new Error("IMGBB_API_KEY is missing");
+  }
+
+  const formData = new FormData();
+
+  const imageBlob = new Blob(
+    [new Uint8Array(params.buffer)],
+    { type: params.mimeType }
+  );
+
+  formData.append(
+    "image",
+    imageBlob,
+    `pixelmart-${randomUUID()}.${params.format}`
+  );
+
+  const endpoint = new URL("https://api.imgbb.com/1/upload");
+  endpoint.searchParams.set("key", apiKey);
+
+  const response = await fetch(endpoint, {
+    method: "POST",
+    body: formData,
+    signal: AbortSignal.timeout(30_000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`ImgBB upload failed with status ${response.status}`);
+  }
+
+  const result = (await response.json()) as {
+    success?: boolean;
+    data?: {
+      url?: string;
+      display_url?: string;
+    };
+  };
+
+  if (!result.success) {
+    throw new Error("ImgBB rejected the image upload");
+  }
+
+  const url = result.data?.display_url || result.data?.url;
+
+  if (!url || !isValidImageUrl(url)) {
+    throw new Error("ImgBB did not return a valid image URL");
+  }
+
+  return url;
+}
+
+/**
+ * Uploads one public image to both ImgBB and Cloudinary.
+ *
+ * The private downloadable product file pipeline is not affected.
  */
 function createImageUploadHandler(purpose: PublicImagePurpose) {
-  return async (req: Request, res: Response, _next: NextFunction) => {
+  return async (req: Request, res: Response) => {
     const file = req.file;
 
     if (!file) {
@@ -126,11 +206,14 @@ function createImageUploadHandler(purpose: PublicImagePurpose) {
       });
     }
 
-    // Never trust the browser-provided MIME type alone: verify magic bytes.
+    // Verify the actual file signature.
     const detectedMime = detectImageMime(file.buffer);
+
     if (
       !detectedMime ||
-      !(ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(detectedMime)
+      !(ALLOWED_IMAGE_MIME_TYPES as readonly string[]).includes(
+        detectedMime
+      )
     ) {
       return res.status(400).json({
         success: false,
@@ -139,34 +222,59 @@ function createImageUploadHandler(purpose: PublicImagePurpose) {
       });
     }
 
+    const format = mimeToImageFormat(
+      detectedMime as AllowedImageMimeType
+    );
+
     try {
-      const url = await uploadPublicImageToCloudinary({
-        buffer: file.buffer,
-        folder: PUBLIC_IMAGE_FOLDERS[purpose],
-        format: mimeToImageFormat(detectedMime as AllowedImageMimeType),
-      });
+      // Upload to both services.
+      const [cloudinaryUrl, imgbbUrl] = await Promise.all([
+        uploadPublicImageToCloudinary({
+          buffer: file.buffer,
+          folder: PUBLIC_IMAGE_FOLDERS[purpose],
+          format,
+        }),
+
+        uploadPublicImageToImgBB({
+          buffer: file.buffer,
+          format,
+          mimeType: detectedMime,
+        }),
+      ]);
 
       return res.status(201).json({
         success: true,
-        message: "Image uploaded successfully",
-        url,
+        message: "Image uploaded successfully to both services",
+
+        // Backward compatibility with existing frontend.
+        url: cloudinaryUrl,
+
+        // Explicit URLs for both storage providers.
+        cloudinaryUrl,
+        imgbbUrl,
+
+        image: {
+          cloudinaryUrl,
+          imgbbUrl,
+        },
       });
     } catch (error) {
       console.error(
-        `[uploads] Cloudinary ${purpose} upload failed:`,
+        `[uploads] ${purpose} dual image upload failed:`,
         error instanceof Error ? error.message : "unknown error"
       );
+
       return res.status(502).json({
         success: false,
-        message: "Could not upload image right now. Please try again.",
+        message:
+          "Image upload failed. Please try again.",
       });
     }
   };
 }
 
-// Profile photo uploads. Intentionally unauthenticated (with per-IP rate
-// limiting) so the sign-up form can upload and preview a photo before the
-// account/session exists. The same endpoint is used from the profile page.
+// Profile avatar upload.
+// Unauthenticated to support registration before a session exists.
 router.post(
   "/avatar",
   rateLimitAvatarUpload,
@@ -174,9 +282,8 @@ router.post(
   createImageUploadHandler("avatar")
 );
 
-// Product thumbnails are seller-only and stored publicly in
-// `pixelmart/thumbnails`, separate from private downloadable product files in
-// `pixelmart/products` (resource_type: "raw", type: "authenticated").
+// Product thumbnail upload.
+// Seller-only.
 router.post(
   "/product-thumbnail",
   authenticate,
