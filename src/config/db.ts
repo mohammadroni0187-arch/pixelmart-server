@@ -1,4 +1,3 @@
-
 import { MongoClient, type Db } from "mongodb";
 import { ensureIndexes } from "./indexes.js";
 
@@ -9,52 +8,36 @@ if (!uri || !databaseName) {
   throw new Error("MongoDB environment variables are missing");
 }
 
-/**
- * One MongoClient for the whole container with a self-healing connection
- * lifecycle (`ensureDb`).
- *
- * Why this exists: in production the serverless entrypoint is `src/app.ts`
- * (the Express builder never loads `server.ts`), so the old startup
- * `connectDB()` never ran and the driver connected lazily on the first
- * operation. When that first attempt timed out, the client was left with a
- * *closed* topology and every later operation in the same container failed
- * fast with `MongoTopologyClosedError` until the instance was recycled. An
- * explicit `connect()` replaces a closed topology, so `ensureDb()` is now
- * the single path that establishes — and repairs — the connection; the
- * `/api` guard in `app.ts` awaits it before any handler runs.
- */
 export const mongoClient = new MongoClient(uri, {
   appName: "pixelmart-api",
-  // Fail each attempt quickly and retry with a fresh topology instead of
-  // blocking one request for the 30s driver default (the cold-start server
-  // selection timeouts seen in production). Worst case ≈ 31s, inside the
-  // function execution budget.
-  serverSelectionTimeoutMS: 10_000,
+  serverSelectionTimeoutMS: 6_000,
+  connectTimeoutMS: 6_000,
+  maxIdleTimeMS: 30_000,
+  maxPoolSize: 10,
 });
 
-const MAX_CONNECT_ATTEMPTS = 3;
+const MAX_CONNECT_ATTEMPTS = 2;
 const RETRY_DELAY_MS = 500;
+const VERIFY_AFTER_MS = 5_000;
 
-type ConnectState = "idle" | "connecting" | "connected";
-
-let state: ConnectState = "idle";
 let pending: Promise<Db> | null = null;
+let verifying: Promise<Db> | null = null;
+let lastVerifiedAt = 0;
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/**
- * Zero-cost liveness check on the driver's current topology. A `ping` would
- * cost a round trip on every request; `topology.isConnected()` is the same
- * signal the driver itself uses before reusing a topology.
- */
 function topologyHealthy(): boolean {
   const topology = (
     mongoClient as unknown as {
       topology?: { isConnected?: () => boolean };
     }
   ).topology;
-  return typeof topology?.isConnected === "function" && topology.isConnected();
+
+  return (
+    typeof topology?.isConnected === "function" &&
+    topology.isConnected()
+  );
 }
 
 async function connectWithRetries(): Promise<Db> {
@@ -62,29 +45,38 @@ async function connectWithRetries(): Promise<Db> {
 
   for (let attempt = 1; attempt <= MAX_CONNECT_ATTEMPTS; attempt++) {
     try {
-      // Replaces a closed/failed topology with a fresh one; no-ops when the
-      // existing topology is already healthy.
       await mongoClient.connect();
-      console.log(`MongoDB connected successfully! (attempt ${attempt})`);
 
       const db = mongoClient.db(databaseName);
-      // Best effort, once per container: the marketplace indexes that
-      // `server.ts` used to build at startup (they never ran in production).
-      // Never blocks the request — `ensureIndexes` is idempotent and caches
-      // its own run.
+
+      console.log(
+        `MongoDB connected successfully! (attempt ${attempt})`
+      );
+
+      lastVerifiedAt = Date.now();
+
       void ensureIndexes(db).catch((error) => {
         console.error(
           "[db] index bootstrap failed:",
           error instanceof Error ? error.message : "unknown error"
         );
       });
+
       return db;
     } catch (error) {
       lastError = error;
+
+      // A failed connect leaves the driver holding a CLOSED topology; any
+      // operation that touches the client before the next successful connect
+      // throws MongoTopologyClosedError. close() drops it so the next
+      // connect() starts clean.
+      await mongoClient.close().catch(() => {});
+
       console.error(
         `[db] connect attempt ${attempt}/${MAX_CONNECT_ATTEMPTS} failed:`,
         error instanceof Error ? error.message : "unknown error"
       );
+
       if (attempt < MAX_CONNECT_ATTEMPTS) {
         await sleep(RETRY_DELAY_MS * attempt);
       }
@@ -94,52 +86,91 @@ async function connectWithRetries(): Promise<Db> {
   throw lastError;
 }
 
-/**
- * Returns a connected `Db`, starting or repairing the shared connection.
- * Safe to call on every request: concurrent callers share one attempt, and
- * a failed attempt clears the cache so the next caller retries from scratch.
- */
+async function verifyConnection(): Promise<Db> {
+  const db = mongoClient.db(databaseName);
+
+  try {
+    await db.command({ ping: 1 }, { timeoutMS: 3_000 });
+    lastVerifiedAt = Date.now();
+    return db;
+  } catch (error) {
+    // Typical on serverless: the container resumed with sockets Atlas already
+    // closed. Rebuild the connection inside this same request instead of
+    // failing it.
+    console.warn(
+      "[db] stale connection, reconnecting:",
+      error instanceof Error ? error.name : "unknown error"
+    );
+    await mongoClient.close().catch(() => {});
+    return connectWithRetries();
+  }
+}
+
 export function ensureDb(): Promise<Db> {
-  if (state === "connecting" && pending) return pending;
-  if (state === "connected" && pending && topologyHealthy()) return pending;
+  if (pending) {
+    return pending;
+  }
 
-  // "idle", or the topology died after a successful connect: (re)connect.
-  state = "connecting";
-  const attempt = connectWithRetries();
-  pending = attempt;
+  if (verifying) {
+    return verifying;
+  }
 
-  void attempt.then(
+  if (topologyHealthy()) {
+    if (Date.now() - lastVerifiedAt < VERIFY_AFTER_MS) {
+      return Promise.resolve(mongoClient.db(databaseName));
+    }
+
+    const verification = verifyConnection();
+    verifying = verification;
+
+    void verification.then(
+      () => {
+        if (verifying === verification) {
+          verifying = null;
+        }
+      },
+      () => {
+        if (verifying === verification) {
+          verifying = null;
+        }
+      }
+    );
+
+    return verification;
+  }
+
+  const connection = connectWithRetries();
+  pending = connection;
+
+  void connection.then(
     () => {
-      if (pending === attempt) state = "connected";
+      if (pending === connection) {
+        pending = null;
+      }
     },
     () => {
-      if (pending === attempt) {
-        state = "idle";
+      if (pending === connection) {
         pending = null;
       }
     }
   );
 
-  return attempt;
+  return connection;
 }
 
-/**
- * Sync accessor for route handlers. The `/api` guard in `app.ts` has
- * awaited `ensureDb()` before any handler runs, so the client is connected
- * by the time this is called; the driver would otherwise connect lazily.
- */
 export function getDB(): Db {
   return mongoClient.db(databaseName);
 }
 
-/** Explicit connect used by `server.ts` and `scripts/promote-admin.ts`. */
 export async function connectDB(): Promise<Db> {
   return ensureDb();
 }
 
-// Start connecting the moment this module is imported (production imports it
-// through `app.ts` during cold start) so the first request joins an attempt
-// already in flight instead of starting the clock. A failure here is
-// swallowed on purpose: the state machine above clears the cache and the
-// next `ensureDb()` call retries.
-void ensureDb().catch(() => {});
+// Begin connection during module initialization.
+// A failed attempt is handled by the next ensureDb() call.
+void ensureDb().catch((error) => {
+  console.error(
+    "[db] initial connection failed:",
+    error instanceof Error ? error.message : "unknown error"
+  );
+});
