@@ -7,7 +7,7 @@ import multer from "multer";
 import { ObjectId } from "mongodb";
 import { toNodeHandler } from "better-auth/node";
 import { auth } from "./config/auth.js";
-import { getDB } from "./config/db.js";
+import { ensureDb, getDB } from "./config/db.js";
 import { authenticate } from "./middleware/authenticate.js";
 import { authorize } from "./middleware/authorize.js";
 import { isAllowedOrigin } from "./config/origins.js";
@@ -51,6 +51,23 @@ app.use(
     credentials: true,
   })
 );
+
+// Every API request shares one healthy MongoDB connection. In production the
+// entrypoint is this file (never `server.ts`), so the connection is
+// established here: `ensureDb()` also repairs a closed topology, which would
+// otherwise fail every request in this container until it is recycled. When
+// the database is genuinely unreachable the request fails fast with a 503
+// instead of a generic 500.
+app.use("/api", (_req, res, next) => {
+  ensureDb().then(
+    () => next(),
+    () =>
+      res.status(503).json({
+        success: false,
+        message: "Database unavailable. Please try again.",
+      })
+  );
+});
 
 // Stripe webhooks require the raw request body for signature verification.
 // Mounted BEFORE express.json() so the payload is never parsed or re-encoded;
