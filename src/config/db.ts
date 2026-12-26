@@ -35,7 +35,10 @@ export const mongoClient = new MongoClient(uri, {
 const MAX_CONNECT_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 500;
 
-let dbPromise: Promise<Db> | null = null;
+type ConnectState = "idle" | "connecting" | "connected";
+
+let state: ConnectState = "idle";
+let pending: Promise<Db> | null = null;
 
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -45,6 +48,14 @@ const sleep = (ms: number) =>
  * cost a round trip on every request; `topology.isConnected()` is the same
  * signal the driver itself uses before reusing a topology.
  */
+function topologyHealthy(): boolean {
+  const topology = (
+    mongoClient as unknown as {
+      topology?: { isConnected?: () => boolean };
+    }
+  ).topology;
+  return typeof topology?.isConnected === "function" && topology.isConnected();
+}
 
 async function connectWithRetries(): Promise<Db> {
   let lastError: unknown;
@@ -89,14 +100,27 @@ async function connectWithRetries(): Promise<Db> {
  * a failed attempt clears the cache so the next caller retries from scratch.
  */
 export function ensureDb(): Promise<Db> {
-  if (!dbPromise) {
-    dbPromise = connectWithRetries().catch((error) => {
-      dbPromise = null;
-      throw error;
-    });
-  }
+  if (state === "connecting" && pending) return pending;
+  if (state === "connected" && pending && topologyHealthy()) return pending;
 
-  return dbPromise;
+  // "idle", or the topology died after a successful connect: (re)connect.
+  state = "connecting";
+  const attempt = connectWithRetries();
+  pending = attempt;
+
+  void attempt.then(
+    () => {
+      if (pending === attempt) state = "connected";
+    },
+    () => {
+      if (pending === attempt) {
+        state = "idle";
+        pending = null;
+      }
+    }
+  );
+
+  return attempt;
 }
 
 /**
