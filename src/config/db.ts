@@ -66,12 +66,8 @@ async function connectWithRetries(): Promise<Db> {
     } catch (error) {
       lastError = error;
 
-      // A failed connect leaves the driver holding a CLOSED topology; any
-      // operation that touches the client before the next successful connect
-      // throws MongoTopologyClosedError. close() drops it so the next
-      // connect() starts clean.
-      await mongoClient.close().catch(() => {});
-
+      // Do not close() here: the client is shared, and closing it breaks other
+      // in-flight operations. The next connect() builds a fresh topology.
       console.error(
         `[db] connect attempt ${attempt}/${MAX_CONNECT_ATTEMPTS} failed:`,
         error instanceof Error ? error.message : "unknown error"
@@ -94,14 +90,11 @@ async function verifyConnection(): Promise<Db> {
     lastVerifiedAt = Date.now();
     return db;
   } catch (error) {
-    // Typical on serverless: the container resumed with sockets Atlas already
-    // closed. Rebuild the connection inside this same request instead of
-    // failing it.
+    // Reconnect without close(), so other in-flight requests are not broken.
     console.warn(
-      "[db] stale connection, reconnecting:",
+      "[db] connection check failed:",
       error instanceof Error ? error.name : "unknown error"
     );
-    await mongoClient.close().catch(() => {});
     return connectWithRetries();
   }
 }
